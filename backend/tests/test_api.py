@@ -1,0 +1,156 @@
+"""FastAPI REST endpoint tests covering import, upload, baseline inspection & A/B comparison."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from tests.conftest import REAL_BASE_IBT, REAL_MOD_IBT, build_synthetic_ibt
+
+
+def test_health_and_car_endpoints(temp_db: Path) -> None:
+    with TestClient(app) as client:
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+
+        r_cars = client.get("/api/cars")
+        assert r_cars.status_code == 200
+        car_paths = [c["car_path"] for c in r_cars.json()["cars"]]
+        assert "fordmustanggt3" in car_paths
+
+        r_mustang = client.get("/api/cars/fordmustanggt3")
+        assert r_mustang.status_code == 200
+        assert len(r_mustang.json()["parameters"]) == 11
+
+        r_local = client.get("/api/local-files")
+        assert r_local.status_code == 200
+        assert r_local.json()["folder"] == "Telemetry Files"
+        assert isinstance(r_local.json()["files"], list)
+
+
+def test_import_idempotency_upload_and_baseline(temp_db: Path, tmp_path: Path) -> None:
+    syn_path = build_synthetic_ibt(tmp_path / "syn_base.ibt")
+
+    with TestClient(app) as client:
+        r1 = client.post("/api/sessions/import", json={"file_path": str(syn_path)})
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["already_existed"] is False
+        assert d1["clean_lap_count"] == 1
+        assert d1["best_clean_lap_number"] == 2
+        sid = d1["session_id"]
+
+        # Re-importing identical file should be idempotent
+        r2 = client.post("/api/sessions/import", json={"file_path": str(syn_path)})
+        assert r2.status_code == 200
+        assert r2.json()["already_existed"] is True
+        assert r2.json()["session_id"] == sid
+
+        # Inspect baseline
+        r_base = client.get(f"/api/sessions/{sid}/baseline")
+        assert r_base.status_code == 200
+        payload = r_base.json()
+        assert payload["canonical_setup"]["effective_brake_bias_pct"] == pytest.approx(52.5)
+        assert payload["canonical_setup"]["brake_bias_source"] == "live_telemetry"
+        assert len(payload["live_override_notes"]) == 1
+        assert payload["calibration"]["status"] == "uncalibrated"
+        assert len(payload["profile"]["lap_dist_pct"]) == 1000
+
+        # Upload a modified synthetic file via multipart endpoint
+        mod_path = build_synthetic_ibt(tmp_path / "syn_mod.ibt", rear_wing_deg=1, rear_arb=2)
+        with open(mod_path, "rb") as fh:
+            r_up = client.post(
+                "/api/sessions/upload",
+                files={"file": ("daytona_mod_upload.ibt", fh, "application/octet-stream")},
+            )
+        assert r_up.status_code == 200
+        assert r_up.json()["file_name"] == "daytona_mod_upload.ibt"
+
+
+@pytest.mark.skipif(not REAL_BASE_IBT.is_file() or not REAL_MOD_IBT.is_file(), reason="Real Daytona .ibt files not present")
+def test_real_daytona_import_and_fuel_matched_compare(temp_db: Path) -> None:
+    with TestClient(app) as client:
+        r_base = client.post("/api/sessions/import", json={"file_path": str(REAL_BASE_IBT)})
+        r_mod = client.post("/api/sessions/import", json={"file_path": str(REAL_MOD_IBT)})
+        assert r_base.status_code == 200
+        assert r_mod.status_code == 200
+
+        base_id = r_base.json()["session_id"]
+        mod_id = r_mod.json()["session_id"]
+
+        r_cmp = client.get(f"/api/sessions/compare?base_id={base_id}&mod_id={mod_id}&match_fuel=true")
+        assert r_cmp.status_code == 200
+        cmp_data = r_cmp.json()
+
+        # Fuel-matched mode should match Baseline Lap 2 against Modified Lap 4
+        assert cmp_data["baseline"]["lap"]["lap_number"] == 2
+        assert cmp_data["modified"]["lap"]["lap_number"] == 4
+        assert len(cmp_data["live_override_notes"]) >= 1
+        assert "54.0%" in cmp_data["live_override_notes"][0]
+
+        deltas = cmp_data["telemetry_deltas"]
+        assert deltas["lap_time_sec"] < -0.7
+        assert deltas["hs_avg_lr_mm"] > 1.5
+        assert deltas["hs_avg_rr_mm"] > 1.5
+        assert deltas["min_rr_mm"] > 1.5  # Lifted from -1.58 mm bottoming to +0.60 mm clean
+
+        diffs = {d["key"]: d for d in cmp_data["v1_setup_diffs"]}
+        assert diffs["rear_wing_deg"]["delta_value"] == pytest.approx(-1.0)
+        assert diffs["rear_bump_gap_mm"]["delta_value"] == pytest.approx(-4.0)
+        assert "effective_brake_bias_pct" not in diffs
+
+        assert cmp_data["rsi_pair_eligibility"]["eligible_for_rsi_calibration"] is True
+
+        # Phase 2 API: Uncalibrated simulation -> Calibration -> Calibrated simulation
+        r_sim_uncal = client.post(
+            "/api/simulate",
+            json={
+                "session_id": base_id,
+                "click_deltas": {
+                    "rear_wing_deg": -1,
+                    "front_arb_blades": -2,
+                    "rear_arb_blades": -2,
+                    "rear_bump_gap_mm": -4,
+                },
+                "use_calibration": True,
+            },
+        )
+        assert r_sim_uncal.status_code == 200
+        sim_uncal = r_sim_uncal.json()
+        assert sim_uncal["calibration"]["status"] == "uncalibrated"
+        assert len(sim_uncal["garage_change_sheet"]["changes"]) == 4
+        assert len(sim_uncal["race_engineer_summary"]) >= 3
+
+        r_cal = client.post(
+            "/api/calibrate",
+            json={
+                "car_path": "fordmustanggt3",
+                "pairs": [{"base_id": base_id, "mod_id": mod_id}],
+            },
+        )
+        assert r_cal.status_code == 200
+        cal_data = r_cal.json()
+        assert cal_data["accepted"] is True
+        assert cal_data["rh_rmse_after_mm"] <= cal_data["rh_rmse_before_mm"]
+
+        r_status = client.get("/api/calibration/fordmustanggt3?track_name=daytona%202011%20road")
+        assert r_status.status_code == 200
+        st_data = r_status.json()
+        assert st_data["active"]["status"] == "calibrated_car_track"
+        assert st_data["observed_bounds"]["rear_wing_deg"]["min_observed"] == pytest.approx(1.0)
+        assert st_data["observed_bounds"]["rear_wing_deg"]["max_observed"] == pytest.approx(2.0)
+
+        r_sim_cal = client.post(
+            "/api/simulate",
+            json={
+                "session_id": base_id,
+                "click_deltas": {"rear_wing_deg": -1, "rear_bump_gap_mm": -4},
+                "use_calibration": True,
+            },
+        )
+        assert r_sim_cal.status_code == 200
+        assert r_sim_cal.json()["calibration"]["status"] == "calibrated_car_track"

@@ -1,0 +1,27 @@
+# iRacing telemetry binaries & user telemetry drop folder
+*.ibt
+Telemetry Files/
+
+# Local SQLite database & cached sessions
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python virtual environments & caches
+backend/.venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

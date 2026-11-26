@@ -1,0 +1,169 @@
+import { RotateCcw, SlidersHorizontal } from "lucide-react";
+import type {
+  CanonicalGT3Setup,
+  ObservedBound,
+  SetupParameterSpec,
+} from "../types/api";
+import { SetupCoachTip } from "./SetupCoachTip";
+
+interface VirtualGaragePanelProps {
+  baseSetup: CanonicalGT3Setup;
+  targetValues: Record<string, number>;
+  specs: SetupParameterSpec[];
+  observedBounds: Record<string, ObservedBound>;
+  useCalibration: boolean;
+  onToggleCalibration: (val: boolean) => void;
+  onChangeValue: (key: string, nextVal: number) => void;
+  onResetAll: () => void;
+}
+
+const CATEGORY_ORDER = [
+  "Aero Platform",
+  "Springs & Bump Stops",
+  "Anti-Roll Bars",
+  "Brakes & Diff",
+];
+
+function formatNumber(val: number, step: number): string {
+  const decimals = step < 1 ? 1 : 0;
+  return val.toFixed(decimals);
+}
+
+export function VirtualGaragePanel({
+  baseSetup,
+  targetValues,
+  specs,
+  observedBounds,
+  useCalibration,
+  onToggleCalibration,
+  onChangeValue,
+  onResetAll,
+}: VirtualGaragePanelProps) {
+  const changedCount = specs.filter((spec) => {
+    const baseVal = Number(baseSetup[spec.key] ?? 0);
+    const curVal = targetValues[spec.key] ?? baseVal;
+    return Math.abs(curVal - baseVal) > 1e-6;
+  }).length;
+
+  return (
+    <aside className="card garage-sidebar scroller" aria-label="Virtual Setup Garage">
+      <div className="card-header">
+        <h2 className="card-title">
+          <SlidersHorizontal size={16} /> Virtual Garage
+        </h2>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={changedCount === 0}
+          onClick={onResetAll}
+        >
+          <RotateCcw size={13} /> Reset {changedCount > 0 ? `(${changedCount})` : ""}
+        </button>
+      </div>
+
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "0.5rem",
+          background: "var(--bg-inset)",
+          border: "1px solid var(--border-subtle)",
+          borderRadius: "8px",
+          padding: "0.45rem 0.65rem",
+          fontSize: "0.78rem",
+          marginBottom: "0.65rem",
+          cursor: "pointer",
+        }}
+      >
+        <span>Use RSI Empirical Calibration</span>
+        <input
+          type="checkbox"
+          checked={useCalibration}
+          onChange={(e) => onToggleCalibration(e.target.checked)}
+        />
+      </label>
+
+      {CATEGORY_ORDER.map((category) => {
+        const items = specs.filter((s) => s.category === category);
+        if (items.length === 0) return null;
+        return (
+          <div key={category}>
+            <div className="garage-cat-title">{category}</div>
+            {items.map((spec) => {
+              const baseVal = Number(baseSetup[spec.key] ?? 0);
+              const curVal = targetValues[spec.key] ?? baseVal;
+              const delta = Number((curVal - baseVal).toFixed(4));
+              const clicks = Math.round(delta / spec.step);
+              const isChanged = Math.abs(delta) > 1e-6;
+              const obs = observedBounds[spec.key];
+              const isWithinObserved =
+                obs != null && curVal >= obs.min_observed - 1e-6 && curVal <= obs.max_observed + 1e-6;
+              const likelyFailsTech =
+                (spec.key === "front_rh_mm" || spec.key === "rear_rh_mm") && curVal < 50.0;
+
+              return (
+                <div key={spec.key} className={`knob-row ${isChanged ? "changed" : ""}`}>
+                  <div className="knob-top">
+                    <div className="knob-label-wrap">
+                      <span className="knob-label">{spec.label}</span>
+                      <SetupCoachTip spec={spec} />
+                    </div>
+                    <div className="knob-controls">
+                      <button
+                        type="button"
+                        className="step-btn"
+                        aria-label={`Decrease ${spec.label}`}
+                        onClick={() => onChangeValue(spec.key, Number((curVal - spec.step).toFixed(3)))}
+                      >
+                        −
+                      </button>
+                      <span className="knob-val num">
+                        {formatNumber(curVal, spec.step)} {spec.unit}
+                      </span>
+                      <button
+                        type="button"
+                        className="step-btn"
+                        aria-label={`Increase ${spec.label}`}
+                        onClick={() => onChangeValue(spec.key, Number((curVal + spec.step).toFixed(3)))}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="knob-meta">
+                    <span>
+                      Base: <span className="num">{formatNumber(baseVal, spec.step)}</span>
+                      {spec.key === "effective_brake_bias_pct" &&
+                        baseSetup.brake_bias_source === "live_telemetry" &&
+                        " (wheel live)"}
+                      {obs && (
+                        <>
+                          {" • "}Your range:{" "}
+                          <span className="num">
+                            {formatNumber(obs.min_observed, spec.step)}–{formatNumber(obs.max_observed, spec.step)}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                    {isChanged && (
+                      <span
+                        className={`badge ${
+                          likelyFailsTech ? "badge-red" : isWithinObserved ? "badge-green" : "badge-amber"
+                        }`}
+                        style={{ padding: "0.1rem 0.45rem", fontSize: "0.7rem" }}
+                      >
+                        {clicks > 0 ? `+${clicks}` : clicks} {Math.abs(clicks) === 1 ? "click" : "clicks"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+    </aside>
+  );
+}
