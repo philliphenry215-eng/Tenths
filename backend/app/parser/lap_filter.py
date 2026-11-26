@@ -45,6 +45,9 @@ class LapSummary:
     min_rr_mm: float | None
     min_cfsr_mm: float | None
     bottoming_pct: float | None
+    timing_source: Literal["iracing_official", "sf_interpolated", "tick_span"] = "tick_span"
+    is_official_lap: bool = True
+    off_track_samples: int = 0
 
 
 @dataclass
@@ -158,6 +161,96 @@ def _resolve_static_shock_defl_mm(ibt: ParsedIBT) -> tuple[float, float, float, 
     return None
 
 
+def _interpolate_sf_crossing(
+    st_arr: np.ndarray,
+    pct_arr: np.ndarray,
+    idx_before: int,
+    idx_after: int,
+) -> float | None:
+    """Linearly interpolate exact Start/Finish line crossing time between adjacent ticks."""
+    if idx_before < 0 or idx_after >= st_arr.size or idx_after != idx_before + 1:
+        return None
+    p0 = float(pct_arr[idx_before])
+    p1 = float(pct_arr[idx_after])
+    t0 = float(st_arr[idx_before])
+    t1 = float(st_arr[idx_after])
+    if p0 > 0.85 and p1 < 0.15 and t1 > t0:
+        denom = (1.0 - p0) + p1
+        if denom > 1e-9:
+            frac = (1.0 - p0) / denom
+            return t0 + frac * (t1 - t0)
+    return None
+
+
+def _resolve_lap_timing(
+    *,
+    lap_num: int,
+    lap_arr: np.ndarray,
+    idx: np.ndarray,
+    channels: dict[str, np.ndarray],
+    tick_rate: int,
+    pit_samples: int,
+    min_pct: float,
+    max_pct: float,
+    off_track_samples: int,
+) -> tuple[float, Literal["iracing_official", "sf_interpolated", "tick_span"], bool, float | None]:
+    """Resolve exact iRacing/MoTeC lap time via LapLastLapTime, S/F interpolation, or tick span."""
+    row_count = int(idx.size)
+    st_all = channels.get("SessionTime")
+    pct_all = channels.get("LapDistPct")
+    llt_all = channels.get("LapLastLapTime")
+    lct_all = channels.get("LapCurrentLapTime")
+
+    t_start: float | None = None
+    t_end: float | None = None
+    if st_all is not None and pct_all is not None and row_count > 0:
+        i0 = int(idx[0])
+        i1 = int(idx[-1])
+        if i0 > 0 and int(lap_arr[i0 - 1]) == lap_num - 1:
+            t_start = _interpolate_sf_crossing(st_all, pct_all, i0 - 1, i0)
+        if i1 + 1 < lap_arr.size and int(lap_arr[i1 + 1]) == lap_num + 1:
+            t_end = _interpolate_sf_crossing(st_all, pct_all, i1, i1 + 1)
+
+    # Tier 1: Official iRacing settled LapLastLapTime delivered in lap L + 1
+    if llt_all is not None and lct_all is not None:
+        next_mask = lap_arr == (lap_num + 1)
+        if np.any(next_mask):
+            nxt_lct = lct_all[next_mask]
+            nxt_llt = llt_all[next_mask]
+            resets = np.where(nxt_lct < 5.0)[0]
+            if resets.size > 0:
+                settle_idx = min(int(nxt_llt.size) - 1, int(resets[0]) + 5)
+                settled_llt = float(nxt_llt[settle_idx])
+                if settled_llt > 0.0 and np.isfinite(settled_llt):
+                    return round(settled_llt, 4), "iracing_official", True, t_start
+                if settled_llt <= 0.0:
+                    # iRacing explicitly invalidated this lap (out-lap, in-lap, or 1x off-track)
+                    if t_start is not None and t_end is not None and t_end > t_start:
+                        return round(t_end - t_start, 4), "sf_interpolated", False, t_start
+                    if st_all is not None:
+                        span = float(st_all[idx[-1]] - st_all[idx[0]])
+                        dur = round(span + (1.0 / tick_rate), 3) if span > 0 else round(row_count / tick_rate, 3)
+                        return dur, "tick_span", False, t_start
+                    return round(row_count / tick_rate, 3), "tick_span", False, t_start
+
+    # Tier 2: Sub-frame linear Start/Finish line crossing interpolation
+    is_valid_fallback = (
+        pit_samples == 0
+        and min_pct <= 0.03
+        and max_pct >= 0.97
+        and off_track_samples == 0
+    )
+    if t_start is not None and t_end is not None and t_end > t_start:
+        return round(t_end - t_start, 4), "sf_interpolated", is_valid_fallback, t_start
+
+    # Tier 3: Raw SessionTime span / sample count fallback
+    if st_all is not None and row_count > 0:
+        span = float(st_all[idx[-1]] - st_all[idx[0]])
+        if span > 0:
+            return round(span + (1.0 / tick_rate), 3), "tick_span", is_valid_fallback, t_start
+    return round(row_count / tick_rate, 3), "tick_span", is_valid_fallback, t_start
+
+
 def extract_and_filter_laps(
     ibt: ParsedIBT,
     setup: CanonicalGT3Setup | None = None,
@@ -179,21 +272,10 @@ def extract_and_filter_laps(
 
     for lap_num in unique_laps:
         mask = lap_arr == lap_num
-        row_count = int(np.sum(mask))
+        idx = np.where(mask)[0]
+        row_count = int(idx.size)
         if row_count == 0:
             continue
-
-        if "SessionTime" in channels:
-            t_arr = channels["SessionTime"][mask]
-            duration_sec = float(max(row_count / tick_rate, float(t_arr[-1] - t_arr[0]) + (1.0 / tick_rate)))
-            # Prefer exact timing difference if consecutive ticks align
-            span = float(t_arr[-1] - t_arr[0])
-            if span > 0:
-                duration_sec = round(span + (1.0 / tick_rate), 3)
-            else:
-                duration_sec = round(row_count / tick_rate, 3)
-        else:
-            duration_sec = round(row_count / tick_rate, 3)
 
         dist_pct = channels["LapDistPct"][mask] if "LapDistPct" in channels else np.linspace(0.0, 1.0, row_count)
         min_pct = float(np.min(dist_pct))
@@ -201,6 +283,21 @@ def extract_and_filter_laps(
 
         pit_arr = channels["OnPitRoad"][mask] if "OnPitRoad" in channels else np.zeros(row_count, dtype=np.int64)
         pit_samples = int(np.sum(pit_arr > 0))
+
+        surface_arr = channels.get("PlayerTrackSurface")
+        off_track_samples = int(np.sum(surface_arr[mask] == 0)) if surface_arr is not None else 0
+
+        duration_sec, timing_source, is_official_lap, sf_t_start = _resolve_lap_timing(
+            lap_num=lap_num,
+            lap_arr=lap_arr,
+            idx=idx,
+            channels=channels,
+            tick_rate=tick_rate,
+            pit_samples=pit_samples,
+            min_pct=min_pct,
+            max_pct=max_pct,
+            off_track_samples=off_track_samples,
+        )
 
         speed = channels["Speed"][mask] if "Speed" in channels else np.zeros(row_count, dtype=np.float64)
         min_speed = float(np.min(speed))
@@ -262,15 +359,16 @@ def extract_and_filter_laps(
             bottoming_pct = None
 
         zeros = np.zeros(row_count, dtype=np.float64)
-        elapsed_series = (
-            _resample_series(
+        if "SessionTime" in channels and row_count > 0:
+            t_lap = channels["SessionTime"][mask]
+            t_origin = sf_t_start if sf_t_start is not None else float(t_lap[0])
+            elapsed_series = _resample_series(
                 dist_pct,
-                channels["SessionTime"][mask] - channels["SessionTime"][mask][0],
+                np.maximum(0.0, t_lap - t_origin),
                 grid,
             )
-            if "SessionTime" in channels and row_count > 0
-            else [round(float(v * duration_sec), 4) for v in grid]
-        )
+        else:
+            elapsed_series = [round(float(v * duration_sec), 4) for v in grid]
         binned_profile: dict[str, list[float]] = {
             "lap_dist_pct": [round(float(v), 4) for v in grid],
             "elapsed_sec": elapsed_series,
@@ -333,6 +431,9 @@ def extract_and_filter_laps(
             min_rr_mm=min_rr,
             min_cfsr_mm=min_cfsr,
             bottoming_pct=bottoming_pct,
+            timing_source=timing_source,
+            is_official_lap=is_official_lap,
+            off_track_samples=off_track_samples,
         )
         results.append(ExtractedLap(summary=summary, binned_profile=binned_profile))
 

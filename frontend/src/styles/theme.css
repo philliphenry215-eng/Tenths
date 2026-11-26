@@ -1631,6 +1631,202 @@ details.eng-details:not([open])::details-content {
   padding: 8px 10px;
 }
 
+/* ==========================================================================
+   Decluttered 3-Tab Redesign: Run Mode Switch, Speed Experiments, Drawer & IBT Reader
+   ========================================================================== */
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 10px;
+  background: var(--bg-extreme);
+  border: 1px solid var(--border-strong);
+}
+
+.mode-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.mode-toggle-btn:hover {
+  color: var(--text-primary);
+}
+
+.mode-toggle-btn[aria-pressed="true"] {
+  background: var(--accent-primary);
+  color: var(--accent-primary-text);
+}
+
+.exp-boundary-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--amber-soft);
+  border: 1px solid rgba(255, 165, 50, 0.3);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.exp-envelope-note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--badge-blue-text);
+}
+
+/* Secondary Slide-Over Drawer (Memory & Calibration) */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(5, 8, 14, 0.62);
+  backdrop-filter: blur(4px);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.drawer-panel {
+  width: min(760px, 96vw);
+  height: 100%;
+  background: var(--bg-canvas);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-window);
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-divider);
+  background: var(--bg-panel);
+}
+
+.drawer-subtabs {
+  display: flex;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-divider);
+  background: var(--bg-panel);
+}
+
+.drawer-body {
+  padding: 16px 18px 24px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+/* Complete IBT Reader Workspace */
+.ibt-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ibt-channel-layout {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .ibt-channel-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ibt-channel-sidebar {
+  background: var(--bg-extreme);
+  border: 1px solid var(--border-divider);
+  border-radius: 10px;
+  padding: 12px;
+  max-height: 620px;
+  overflow-y: auto;
+}
+
+.ibt-search-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  margin-bottom: 10px;
+}
+
+.ibt-channel-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ibt-channel-chip:hover {
+  background: var(--bg-hover);
+}
+
+.ibt-channel-chip.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-primary-hover-border);
+  font-weight: 600;
+}
+
+.ibt-setup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.ibt-setup-card {
+  background: var(--bg-extreme);
+  border: 1px solid var(--border-divider);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.ibt-setup-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--border-divider);
+  font-size: 12.5px;
+}
+
+.ibt-setup-row:last-child {
+  border-bottom: none;
+}
+
+.ibt-lap-row-selected {
+  background: var(--accent-soft) !important;
+}
+
 /* Forced Colors Mode (Windows High Contrast) */
 @media (forced-colors: active) {
   .btn,

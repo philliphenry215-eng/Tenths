@@ -29,6 +29,52 @@ _FILENAME_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s+(\d{2}-\d{2}-\d{2})")
 _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
 CheckStatus = Literal["optimized", "watch", "action"]
+RunMode = Literal["qualifying", "race"]
+
+
+class StintLapPoint(BaseModel):
+    """Per-lap stint pace and balance tracking point across clean flying laps."""
+
+    stint_lap_index: int
+    lap_number: int
+    duration_sec: float
+    fuel_avg_l: float | None = None
+    fuel_adjusted_sec: float
+    mean_us_deg: float
+    countersteer_bins: int
+    steer_activity_deg_s: float
+
+
+class StintAnalysis(BaseModel):
+    """Short-run vs. long-run pace drop-off and balance drift analysis."""
+
+    clean_lap_count: int
+    run_classification: Literal["short_run", "medium_stint", "long_stint"]
+    pace_trend_label: str
+    pace_delta_early_vs_late_sec: float | None = None
+    balance_drift_label: str
+    balance_drift_us_deg: float | None = None
+    countersteer_drift_bins: float | None = None
+    short_vs_long_summary: str
+    tire_snapshot_summary: str
+    laps: list[StintLapPoint] = Field(default_factory=list)
+
+
+class SpeedExperiment(BaseModel):
+    """Boundary-pushing or leak-fixing next setup experiment for the driver."""
+
+    id: str
+    priority: int
+    kind: Literal["fix_leak", "push_boundary"]
+    goal_tag: Literal["Qualifying Peak", "Race Long-Run", "Both"]
+    title: str
+    clicks_summary: str
+    changes: list[dict[str, Any]]
+    target_values: dict[str, float]
+    why_faster: str
+    boundary_warning: str
+    telemetry_proof: list[str]
+    envelope_note: str | None = None
 
 
 class HealthCheckItem(BaseModel):
@@ -156,13 +202,17 @@ class TrackTransferMemory(BaseModel):
 
 
 class EngineerReportResponse(BaseModel):
-    """Full Phase 4 Setup Engineer payload returned to the dashboard."""
+    """Full Find Speed coaching payload (Qualifying vs Race experiments, stint analysis, debrief, and track memory)."""
 
+    run_mode: RunMode = "race"
+    has_physics_profile: bool = True
     session: dict[str, Any]
     selected_lap: dict[str, Any]
     spin_incident_laps: list[int]
     headline_verdict: str
     calibration: dict[str, Any]
+    stint_analysis: StintAnalysis
+    experiments: list[SpeedExperiment] = Field(default_factory=list)
     health_checks: list[HealthCheckItem]
     recommendations: list[SetupRecommendation]
     combined_target_values: dict[str, float]
@@ -1118,6 +1168,443 @@ def _build_recommendations(
     return recs, combined_full
 
 
+def _build_stint_analysis(
+    *,
+    all_laps_with_prof: list[dict[str, Any]],
+    priors: CarPhysicalPriors,
+    tires: dict[str, Any],
+    run_mode: RunMode,
+) -> StintAnalysis:
+    """Measure lap-by-lap fuel-adjusted pace drop-off and balance drift across clean flying laps."""
+    clean_laps = [l for l in all_laps_with_prof if l["is_clean"]]
+    points: list[StintLapPoint] = []
+    base_fuel = clean_laps[0].get("fuel_avg_l") if clean_laps else None
+
+    for idx_c, lap in enumerate(clean_laps, start=1):
+        prof = lap["binned_profile"]
+        dur = float(lap["duration_sec"])
+        f_val = lap.get("fuel_avg_l")
+        if base_fuel is not None and f_val is not None:
+            fuel_adj = round(dur + (float(base_fuel) - float(f_val)) * 0.025, 4)
+        else:
+            fuel_adj = round(dur, 4)
+
+        turn_mask = segment_corner_phases(prof)["turning"]
+        us_arr = compute_baseline_understeer_deg(prof, priors, turn_mask)
+        spd = np.asarray(prof["speed_mps"], dtype=np.float64)
+        active_slow_med = turn_mask & (spd < 48.6)
+        mean_us = float(np.mean(us_arr[active_slow_med])) if np.any(active_slow_med) else (float(np.mean(us_arr[turn_mask])) if np.any(turn_mask) else 0.0)
+        cs_cnt = int(np.sum(_compute_countersteer_mask(prof)))
+        s_act = float(np.mean(_compute_steer_activity_deg_s(prof, dur)[turn_mask])) if np.any(turn_mask) else 0.0
+
+        points.append(
+            StintLapPoint(
+                stint_lap_index=idx_c,
+                lap_number=int(lap["lap_number"]),
+                duration_sec=round(dur, 4),
+                fuel_avg_l=f_val,
+                fuel_adjusted_sec=fuel_adj,
+                mean_us_deg=round(mean_us, 3),
+                countersteer_bins=cs_cnt,
+                steer_activity_deg_s=round(s_act, 1),
+            )
+        )
+
+    temps = tires.get("temps") or {}
+    tread = tires.get("tread_min") or {}
+    max_t = max(temps.values()) if temps else 0.0
+    if max_t >= 50.0:
+        rf_t = temps.get("RightFront", 0.0)
+        rr_t = temps.get("RightRear", 0.0)
+        f_tr = min(tread.get("LeftFront", 100.0), tread.get("RightFront", 100.0))
+        r_tr = min(tread.get("LeftRear", 100.0), tread.get("RightRear", 100.0))
+        tire_summary = f"Pit Snapshot: RF/RR {rf_t:.0f}°C/{rr_t:.0f}°C • Tread {f_tr:.0f}%F / {r_tr:.0f}%R"
+    else:
+        tire_summary = "Cold starting snapshot — pit in after a run so iRacing logs hot tire temps & wear."
+
+    n_clean = len(points)
+    if n_clean <= 2:
+        run_class: Literal["short_run", "medium_stint", "long_stint"] = "short_run"
+        pace_label = "Short 2-Lap Qualifying Read" if n_clean == 2 else ("Single Flying Lap" if n_clean == 1 else "No Clean Flying Laps")
+        bal_label = "Need 3+ clean laps to measure stint balance drift"
+        if run_mode == "qualifying":
+            summary = (
+                f"{n_clean} clean flying lap(s) — ideal window for Qualifying peak pace. "
+                "Push aero trim, platform, and turn-in rotation to the limit."
+            )
+        else:
+            summary = (
+                f"{n_clean} clean flying lap(s) recorded — shows your short-run speed, "
+                "but run 6+ consecutive green laps to measure true long-run tire fade."
+            )
+        return StintAnalysis(
+            clean_lap_count=n_clean,
+            run_classification=run_class,
+            pace_trend_label=pace_label,
+            balance_drift_label=bal_label,
+            short_vs_long_summary=summary,
+            tire_snapshot_summary=tire_summary,
+            laps=points,
+        )
+
+    run_class = "long_stint" if n_clean >= 6 else "medium_stint"
+    split = max(1, n_clean // 3)
+    early = points[:split]
+    late = points[-split:]
+    pace_delta = round(float(np.mean([p.fuel_adjusted_sec for p in late]) - np.mean([p.fuel_adjusted_sec for p in early])), 3)
+    us_drift = round(float(np.mean([p.mean_us_deg for p in late]) - np.mean([p.mean_us_deg for p in early])), 3)
+    cs_drift = round(float(np.mean([p.countersteer_bins for p in late]) - np.mean([p.countersteer_bins for p in early])), 1)
+
+    if pace_delta <= -0.10:
+        pace_label = f"Improving into stint ({pace_delta:+.2f}s fuel-adj)"
+    elif pace_delta < 0.15:
+        pace_label = f"Holding strong pace ({pace_delta:+.2f}s fuel-adj)"
+    else:
+        pace_label = f"Fading late in stint ({pace_delta:+.2f}s fuel-adj)"
+
+    if us_drift >= 0.06:
+        bal_label = f"Building push late ({us_drift:+.2f}° understeer — fronts working hardest)"
+    elif cs_drift >= 2.0 or us_drift <= -0.06:
+        bal_label = f"Getting looser late ({cs_drift:+.1f} countersteer bins — rears heating up)"
+    else:
+        bal_label = "Balance staying steady from early to late laps"
+
+    if run_mode == "qualifying":
+        best_pt = min(points, key=lambda p: p.duration_sec)
+        summary = (
+            f"Best flyer was Lap {best_pt.lap_number} (stint lap #{best_pt.stint_lap_index}). "
+            "Qualifying mode focuses on peak 2-lap grip and straight-line speed rather than late-stint wear."
+        )
+    else:
+        if pace_delta >= 0.15:
+            summary = (
+                f"Fuel-adjusted pace faded {pace_delta:+.2f}s over {n_clean} clean laps ({bal_label.lower()}). "
+                "Protect the overworked axle so lap-15 pace holds up without giving up short-run turn-in."
+            )
+        else:
+            summary = (
+                f"Solid {n_clean}-lap run holding {pace_delta:+.2f}s fuel-adjusted pace. "
+                "You have stability margin to push for extra short-run speed while watching late-stint tire heat."
+            )
+
+    return StintAnalysis(
+        clean_lap_count=n_clean,
+        run_classification=run_class,
+        pace_trend_label=pace_label,
+        pace_delta_early_vs_late_sec=pace_delta,
+        balance_drift_label=bal_label,
+        balance_drift_us_deg=us_drift,
+        countersteer_drift_bins=cs_drift,
+        short_vs_long_summary=summary,
+        tire_snapshot_summary=tire_summary,
+        laps=points,
+    )
+
+
+def _envelope_hint_for_changes(
+    changes: list[dict[str, Any]],
+    observed_bounds: dict[str, dict[str, Any]],
+) -> str | None:
+    """Tell the driver whether an experiment pushes into untested territory vs. previously tried range."""
+    for ch in changes:
+        k = ch["key"]
+        to_val = float(ch["to_value"])
+        b = observed_bounds.get(k)
+        if not b:
+            continue
+        min_obs = float(b["min_observed"])
+        max_obs = float(b["max_observed"])
+        unit = ch["unit"]
+        if to_val < min_obs - 1e-4:
+            return f"New boundary: you haven't tested {ch['label']} below {min_obs:g} {unit} yet."
+        if to_val > max_obs + 1e-4:
+            return f"New boundary: you haven't tested {ch['label']} above {max_obs:g} {unit} yet."
+    return None
+
+
+def _build_speed_experiments(
+    *,
+    setup: CanonicalGT3Setup,
+    adapter: CarProfileAdapter,
+    checks: list[HealthCheckItem],
+    flags: dict[str, Any],
+    stint: StintAnalysis,
+    track_metrics: dict[str, float],
+    observed_bounds: dict[str, dict[str, Any]],
+    base_recs: list[SetupRecommendation],
+    run_mode: RunMode,
+) -> tuple[list[SpeedExperiment], dict[str, float]]:
+    """Build prioritized speed experiments: fix active speed leaks first, then always push unused boundaries."""
+    specs = {s.key: s for s in adapter.parameter_specs()}
+    by_key = {c.key: c for c in checks}
+    experiments: list[SpeedExperiment] = []
+    used_keys: set[str] = set()
+    combined_overrides: dict[str, float] = {}
+
+    def _add_experiment(
+        *,
+        exp_id: str,
+        kind: Literal["fix_leak", "push_boundary"],
+        goal_tag: Literal["Qualifying Peak", "Race Long-Run", "Both"],
+        title: str,
+        knob_targets: dict[str, float],
+        why_faster: str,
+        boundary_warning: str,
+        proof: list[str],
+    ) -> bool:
+        changes_list: list[dict[str, Any]] = []
+        summary_bits: list[str] = []
+        full_targets = {s.key: float(getattr(setup, s.key)) for s in adapter.parameter_specs()}
+
+        for k, raw_to in knob_targets.items():
+            if k not in specs:
+                continue
+            spec = specs[k]
+            cur_val = float(getattr(setup, k))
+            snapped = _step_round(raw_to, spec.step, spec.min_val, spec.max_val)
+            delta = round(snapped - cur_val, 3)
+            if abs(delta) < 1e-6:
+                continue
+            clicks = round(delta / spec.step, 1)
+            full_targets[k] = snapped
+            if k not in combined_overrides:
+                combined_overrides[k] = snapped
+            used_keys.add(k)
+            sign_d = "+" if delta > 0 else ""
+            changes_list.append(
+                {
+                    "key": k,
+                    "label": spec.label,
+                    "unit": spec.unit,
+                    "from_value": cur_val,
+                    "to_value": snapped,
+                    "delta_value": delta,
+                    "delta_clicks": clicks,
+                }
+            )
+            summary_bits.append(f"{spec.label}: {cur_val:g} → {snapped:g} {spec.unit} ({sign_d}{delta:g})")
+
+        if not changes_list:
+            return False
+
+        experiments.append(
+            SpeedExperiment(
+                id=exp_id,
+                priority=len(experiments) + 1,
+                kind=kind,
+                goal_tag=goal_tag,
+                title=title,
+                clicks_summary=" • ".join(summary_bits),
+                changes=changes_list,
+                target_values=full_targets,
+                why_faster=why_faster,
+                boundary_warning=boundary_warning,
+                telemetry_proof=proof,
+                envelope_note=_envelope_hint_for_changes(changes_list, observed_bounds),
+            )
+        )
+        return True
+
+    # Tier 1: Active speed leaks (respecting Q vs Race sensitivity)
+    for rec in base_recs:
+        # In Qualifying mode, skip mild splitter watch (>1.2 mm) so we don't make the car overly conservative
+        if run_mode == "qualifying" and rec.id == "protect_front_splitter" and flags["clean_min_split"] >= 1.2:
+            continue
+        for ch in rec.changes:
+            used_keys.add(ch["key"])
+            combined_overrides[ch["key"]] = float(ch["to_value"])
+        experiments.append(
+            SpeedExperiment(
+                id=rec.id,
+                priority=len(experiments) + 1,
+                kind="fix_leak",
+                goal_tag="Both",
+                title=rec.title,
+                clicks_summary=rec.clicks_summary,
+                changes=rec.changes,
+                target_values=rec.target_values,
+                why_faster=rec.why_plain_english,
+                boundary_warning=rec.expected_tradeoff,
+                telemetry_proof=rec.telemetry_proof,
+                envelope_note=_envelope_hint_for_changes(rec.changes, observed_bounds),
+            )
+        )
+
+    # Race-specific Tier 1: Rear tire overheating / late-stint looseness protection without killing short-run bite
+    if run_mode == "race" and "rear_arb_blades" not in used_keys:
+        rear_tire_hot = by_key["tire_balance"].status in ("action", "watch") and "rear" in by_key["tire_balance"].headline.lower()
+        rear_drifting_loose = (stint.countersteer_drift_bins or 0.0) >= 2.0 or (stint.balance_drift_us_deg or 0.0) <= -0.06
+        if rear_tire_hot or rear_drifting_loose:
+            knobs: dict[str, float] = {}
+            if setup.rear_arb_blades > specs["rear_arb_blades"].min_val:
+                knobs["rear_arb_blades"] = setup.rear_arb_blades - 1.0
+            if setup.effective_brake_bias_pct > specs["effective_brake_bias_pct"].min_val + 0.5 and by_key["rear_stability"].status != "action":
+                knobs["effective_brake_bias_pct"] = setup.effective_brake_bias_pct - 0.3
+            if knobs:
+                _add_experiment(
+                    exp_id="race_save_rr_keep_turnin",
+                    kind="fix_leak",
+                    goal_tag="Race Long-Run",
+                    title="Protect Rear Tires Over a Long Run Without Losing Turn-In",
+                    knob_targets=knobs,
+                    why_faster=(
+                        "Softening Rear ARB 1 click takes slip and heat off the outside rear tire over a long stint, "
+                        "while nudging brake bias slightly rearward preserves sharp lap-2 turn-in rotation."
+                    ),
+                    boundary_warning="Stop if the car starts pushing wide on mid-corner throttle or locks rears into heavy braking.",
+                    proof=[
+                        stint.tire_snapshot_summary,
+                        f"Stint balance trend: {stint.balance_drift_label}.",
+                    ],
+                )
+
+    # Tier 2: ALWAYS push the next speed boundary (so Tenths never stalls at 'Looks Optimized')
+    max_speed_kph = float(track_metrics.get("max_speed_kph", 0.0))
+    rear_is_calm = by_key["rear_stability"].status == "optimized"
+    floor_margin_ok = flags["hs_min_rr"] >= (2.8 if run_mode == "qualifying" else 4.0)
+    splitter_margin_ok = flags["clean_min_split"] >= (3.2 if run_mode == "qualifying" else 4.5)
+
+    # Boundary Push 1 (Qualifying & High-Speed Tracks): Trim Rear Wing for free straight-line speed
+    if (
+        len(experiments) < 3
+        and "rear_wing_deg" not in used_keys
+        and rear_is_calm
+        and setup.rear_wing_deg > specs["rear_wing_deg"].min_val
+        and (run_mode == "qualifying" or max_speed_kph >= 255.0)
+    ):
+        _add_experiment(
+            exp_id="push_trim_rear_wing",
+            kind="push_boundary",
+            goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+            title="Trim Rear Wing -1° to Hunt Straight-Line Speed",
+            knob_targets={"rear_wing_deg": setup.rear_wing_deg - 1.0},
+            why_faster=(
+                "Your rear axle is calm with zero spin risk. Taking 1° of wing off cuts aerodynamic drag on the straights "
+                "and shifts aero balance slightly forward for sharper high-speed turn-in."
+            ),
+            boundary_warning="You went too far if the tail feels nervous in fast sweepers or you start needing countersteer saves on exit.",
+            proof=[
+                f"Current rear wing: {setup.rear_wing_deg:g}° (top speed {max_speed_kph:.0f} km/h).",
+                f"Rear stability has headroom: {flags['active_cs_bins']} countersteer bins, {flags['spin_lap_count']} spin laps.",
+            ],
+        )
+
+    # Boundary Push 2: Push Aero Rake / Front Platform closer to peak downforce envelope
+    if len(experiments) < 3 and floor_margin_ok and splitter_margin_ok:
+        if "front_rh_mm" not in used_keys and setup.front_rh_mm >= specs["front_rh_mm"].min_val + 1.0:
+            _add_experiment(
+                exp_id="push_front_aero_rake",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                title="Lower Front Ride Height to Sharpen Front Downforce",
+                knob_targets={"front_rh_mm": setup.front_rh_mm - 1.0},
+                why_faster=(
+                    "You have extra splitter clearance under braking. Dropping static front height 1 mm adds aero rake "
+                    "for stronger front bite in medium and fast turns without adding drag."
+                ),
+                boundary_warning="Stop if front splitter height dips below 2.0 mm under hard braking or entry feels overly darting.",
+                proof=[
+                    f"Min splitter clearance across clean laps: {flags['clean_min_split']:.2f} mm (headroom above 2.0 mm limit).",
+                    f"High-speed min RR clearance: +{flags['hs_min_rr']:.1f} mm.",
+                ],
+            )
+        elif "rear_rh_mm" not in used_keys and setup.rear_rh_mm + 1.0 <= specs["rear_rh_mm"].max_val:
+            _add_experiment(
+                exp_id="push_rear_aero_rake",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                title="Add +1 mm Rear Rake for Stronger Mid-to-Fast Turn-In",
+                knob_targets={"rear_rh_mm": setup.rear_rh_mm + 1.0},
+                why_faster=(
+                    "Your front ride height is already near minimum legal tech height, and your platform has clean margin. "
+                    "Raising the rear +1 mm builds aero rake to help the nose turn in faster through medium/high-speed bends."
+                ),
+                boundary_warning="Back it off if high-speed corner exits start feeling light in the rear or RR tire heat climbs.",
+                proof=[
+                    f"Static front/rear height: {setup.front_rh_mm:.1f}/{setup.rear_rh_mm:.1f} mm (splitter min {flags['clean_min_split']:.2f} mm).",
+                    f"Rear stability clean ({flags['active_cs_bins']} countersteer bins).",
+                ],
+            )
+
+    # Boundary Push 3: Unlock Higher Mid-Corner Apex Speed (Rotation Push)
+    if len(experiments) < 3 and rear_is_calm:
+        us_threshold = -0.02 if run_mode == "qualifying" else 0.05
+        if flags["mean_us"] >= us_threshold and "front_arb_blades" not in used_keys and setup.front_arb_blades > specs["front_arb_blades"].min_val:
+            _add_experiment(
+                exp_id="push_apex_rotation_farb",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                title="Test -1 Click Front ARB for Faster Mid-Corner Apex Speed",
+                knob_targets={"front_arb_blades": setup.front_arb_blades - 1.0},
+                why_faster=(
+                    "Your rear is planted and your slow/medium corners still have slight understeer margin. "
+                    "Softening the Front ARB 1 click frees up outside-front grip so you can carry more speed to the apex and get back to throttle sooner."
+                ),
+                boundary_warning="You crossed the limit if the rear starts stepping out mid-corner or countersteer saves jump above 4–5 per lap.",
+                proof=[
+                    f"Slow/medium corner understeer averages {flags['mean_us']:+.2f}° with only {flags['active_cs_bins']} countersteer bins.",
+                    f"Current ARBs: Front {setup.front_arb_blades:g} / Rear {setup.rear_arb_blades:g}.",
+                ],
+            )
+        elif "effective_brake_bias_pct" not in used_keys and setup.effective_brake_bias_pct >= specs["effective_brake_bias_pct"].min_val + 0.5:
+            _add_experiment(
+                exp_id="push_trail_brake_bias",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                title="Test -0.5% Brake Bias for Sharper Trail-Braking Entry",
+                knob_targets={"effective_brake_bias_pct": setup.effective_brake_bias_pct - 0.5},
+                why_faster=(
+                    "With zero braking snap detected, moving brake bias 0.5% rearward helps rotate the car into the apex "
+                    "under trail braking—often worth a tenth across slow/medium corners and easy to test live on your wheel."
+                ),
+                boundary_warning="Click it back forward immediately if the rear steps out on initial brake hit or ABS spikes.",
+                proof=[
+                    f"Active brake bias: {setup.effective_brake_bias_pct:.1f}%.",
+                    f"Entry/rear stability clean ({flags['active_cs_bins']} countersteer bins).",
+                ],
+            )
+
+    # Boundary Push 4 (Guarantee at least 1 push experiment if everything above was already at mechanical limits)
+    if not any(e.kind == "push_boundary" for e in experiments) and len(experiments) < 3:
+        if "diff_preload_nm" not in used_keys and setup.diff_preload_nm >= specs["diff_preload_nm"].min_val + 10.0:
+            _add_experiment(
+                exp_id="push_diff_coast_rotation",
+                kind="push_boundary",
+                goal_tag="Race Long-Run" if run_mode == "race" else "Qualifying Peak",
+                title="Test -10 Nm Diff Preload to Free Up Mid-Corner Coasting",
+                knob_targets={"diff_preload_nm": setup.diff_preload_nm - 10.0},
+                why_faster=(
+                    "Lowering differential preload lets the rear wheels turn more freely off-throttle through the apex, "
+                    "reducing front-tire scrub (helping Race longevity) while letting you roll higher minimum speed."
+                ),
+                boundary_warning="Put preload back up if the rear feels loose on throttle transition or spins the inside rear tire.",
+                proof=[
+                    f"Current Diff Preload: {setup.diff_preload_nm:.0f} Nm.",
+                    f"Slow/medium corner balance: {flags['mean_us']:+.2f}° understeer.",
+                ],
+            )
+        elif "rear_spring_n_mm" not in used_keys and setup.rear_spring_n_mm + 5.0 <= specs["rear_spring_n_mm"].max_val:
+            _add_experiment(
+                exp_id="push_rear_spring_response",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Race Long-Run",
+                title="Test +5 N/mm Rear Spring for Crisper Exit Platform",
+                knob_targets={"rear_spring_n_mm": setup.rear_spring_n_mm + 5.0},
+                why_faster=(
+                    "Stiffening the rear spring one step reduces squat on throttle pickup, keeping the front nose planted "
+                    "so you can commit to full throttle slightly earlier."
+                ),
+                boundary_warning="Back off 1 step if exit traction gets twitchy over bumps or RR tire heat builds late in a stint.",
+                proof=[
+                    f"Current rear spring: {setup.rear_spring_n_mm:.0f} N/mm (exit rake {flags['exit_rake']:+.1f} mm).",
+                ],
+            )
+
+    combined_full = {s.key: float(getattr(setup, s.key)) for s in adapter.parameter_specs()}
+    combined_full.update(combined_overrides)
+    return experiments, combined_full
+
+
 def _build_corner_diagnostics_and_debrief(
     *,
     session: dict[str, Any],
@@ -1490,9 +1977,10 @@ def build_engineer_report(
     lap_number: int | None = None,
     compare_session_id: int | None = None,
     target_archetype: str | None = None,
+    run_mode: RunMode = "race",
     db_path: Any = None,
 ) -> EngineerReportResponse | None:
-    """Build complete Phase 4 Setup Engineer audit, debrief, click advice, and track memory."""
+    """Build complete Find Speed coaching report: Q vs Race experiments, stint analysis, debrief, and track memory."""
     session = get_session(session_id, db_path=db_path)
     if session is None:
         return None
@@ -1507,6 +1995,7 @@ def build_engineer_report(
     active_setup = CanonicalGT3Setup.model_validate(session["canonical_setup"])
     active_setup = _apply_live_bias(active_setup, selected_lap)
     adapter = get_car_adapter(car_path=session["car_path"], car_id=session.get("car_id"))
+    has_profile = bool(session.get("has_physics_profile", True))
     calibration = get_active_calibration(session["car_path"], session["track_name"], db_path=db_path)
 
     # Identify real spin / aborted incident laps (ignoring tiny <15s post-checkered snippets)
@@ -1559,23 +2048,12 @@ def build_engineer_report(
         spin_laps=spin_laps,
     )
 
-    recommendations, combined_targets = _build_recommendations(
-        setup=active_setup,
-        adapter=adapter,
-        checks=health_checks,
-        flags=diag_flags,
+    stint_analysis = _build_stint_analysis(
+        all_laps_with_prof=all_laps_with_prof,
+        priors=adapter.priors,
+        tires=diag_flags["tires"],
+        run_mode=run_mode,
     )
-
-    n_action = sum(1 for c in health_checks if c.status == "action")
-    n_opt = sum(1 for c in health_checks if c.status == "optimized")
-    if n_action == 0:
-        headline_verdict = f"Strong baseline ({n_opt}/7 areas optimized). Fine-tune by feel or lock this into Track Memory."
-    elif recs_titles := [r.clicks_summary for r in recommendations[:2]]:
-        headline_verdict = (
-            f"{n_opt}/7 areas optimized, {n_action} area(s) need attention — next up: {' | '.join(recs_titles)}."
-        )
-    else:
-        headline_verdict = f"{n_opt}/7 areas optimized, {n_action} area(s) flagged below."
 
     transfer_memory = _build_transfer_memory(
         session=session,
@@ -1584,13 +2062,58 @@ def build_engineer_report(
         db_path=db_path,
     )
 
+    if has_profile:
+        recommendations, _ = _build_recommendations(
+            setup=active_setup,
+            adapter=adapter,
+            checks=health_checks,
+            flags=diag_flags,
+        )
+        experiments, combined_targets = _build_speed_experiments(
+            setup=active_setup,
+            adapter=adapter,
+            checks=health_checks,
+            flags=diag_flags,
+            stint=stint_analysis,
+            track_metrics=transfer_memory.current_fingerprint.metrics,
+            observed_bounds=transfer_memory.observed_bounds,
+            base_recs=recommendations,
+            run_mode=run_mode,
+        )
+    else:
+        recommendations = []
+        experiments = []
+        combined_targets = {}
+
+    mode_label = "Qualifying (2-Lap Peak)" if run_mode == "qualifying" else "Race (Long-Run Pace)"
+    leaks = [e for e in experiments if e.kind == "fix_leak"]
+    pushes = [e for e in experiments if e.kind == "push_boundary"]
+    if not has_profile:
+        headline_verdict = (
+            f"Telemetry & exact lap timing loaded for {session['car_name']}. "
+            "Use IBT Reader for full channel & setup inspection; dedicated virtual click coaching for this car class is coming next."
+        )
+    elif leaks:
+        headline_verdict = (
+            f"{mode_label}: fix {len(leaks)} speed leak(s) first — top move: {leaks[0].clicks_summary}."
+        )
+    elif pushes:
+        headline_verdict = (
+            f"{mode_label}: baseline is solid — time to push the limit! Next experiment: {pushes[0].clicks_summary}."
+        )
+    else:
+        headline_verdict = f"{mode_label}: strong baseline — test fine feel adjustments in Test Setup."
+
     selected_summary = {k: v for k, v in selected_lap.items() if k != "binned_profile"}
     return EngineerReportResponse(
+        run_mode=run_mode,
+        has_physics_profile=has_profile,
         session={
             "id": session["id"],
             "file_name": session["file_name"],
             "car_path": session["car_path"],
             "car_name": session["car_name"],
+            "has_physics_profile": has_profile,
             "track_name": session["track_name"],
             "track_display_name": session["track_display_name"],
             "track_length_km": session.get("track_length_km"),
@@ -1603,6 +2126,8 @@ def build_engineer_report(
         spin_incident_laps=spin_laps,
         headline_verdict=headline_verdict,
         calibration=calibration,
+        stint_analysis=stint_analysis,
+        experiments=experiments,
         health_checks=health_checks,
         recommendations=recommendations,
         combined_target_values=combined_targets,

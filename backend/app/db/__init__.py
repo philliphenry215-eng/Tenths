@@ -1,6 +1,7 @@
 """SQLite database storage and Two-Tier RSI empirical memory schema."""
 
 from .database import (
+    CURRENT_TIMING_VERSION,
     get_active_calibration,
     get_db_path,
     get_lap_with_profile,
@@ -16,11 +17,13 @@ from .database import (
     list_track_profiles,
     log_prediction_audit,
     save_calibration_profile,
+    update_session_laps_timing,
     upsert_session_with_laps,
     upsert_track_profile,
 )
 
 __all__ = [
+    "CURRENT_TIMING_VERSION",
     "get_active_calibration",
     "get_db_path",
     "get_lap_with_profile",
@@ -36,6 +39,7 @@ __all__ = [
     "list_track_profiles",
     "log_prediction_audit",
     "save_calibration_profile",
+    "update_session_laps_timing",
     "upsert_session_with_laps",
     "upsert_track_profile",
 ]

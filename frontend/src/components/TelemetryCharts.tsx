@@ -3,6 +3,13 @@ import { ZoomOut } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ThemeId } from "../App";
 import type { CornerImpactItem, SimulateResponse } from "../types/api";
+import {
+  convertLengthMm,
+  convertSpeedMps,
+  formatSpeedKph,
+  localizeUnitsText,
+  type UnitSystem,
+} from "../utils/units";
 
 interface TelemetryChartsProps {
   simData: SimulateResponse;
@@ -10,6 +17,7 @@ interface TelemetryChartsProps {
   onClearCorner: () => void;
   hasChanges: boolean;
   theme?: ThemeId;
+  units: UnitSystem;
 }
 
 function getChartTheme(theme: ThemeId = "S4SGoldBlue") {
@@ -114,8 +122,12 @@ function useSyncedChart(option: echarts.EChartsOption, groupId: string) {
   return containerRef;
 }
 
-function diffSeries(simArr: number[], baseArr: number[]): number[] {
-  return simArr.map((v, i) => Number((v - (baseArr[i] ?? 0)).toFixed(3)));
+function diffSeries(simArr: number[], baseArr: number[], units: UnitSystem): number[] {
+  return simArr.map((v, i) => convertLengthMm(v - (baseArr[i] ?? 0), units));
+}
+
+function convertSeries(arr: number[], units: UnitSystem): number[] {
+  return arr.map((v) => convertLengthMm(v, units));
 }
 
 export function TelemetryCharts({
@@ -124,7 +136,10 @@ export function TelemetryCharts({
   onClearCorner,
   hasChanges,
   theme = "S4SGoldBlue",
+  units,
 }: TelemetryChartsProps) {
+  const lengthUnit = units === "standard" ? "in" : "mm";
+  const speedUnit = units === "standard" ? "mph" : "km/h";
   const c = getChartTheme(theme);
   const [chartMode, setChartMode] = useState<ChartMode>(hasChanges ? "delta" : "overlay");
   const [userPickedMode, setUserPickedMode] = useState(false);
@@ -177,7 +192,7 @@ export function TelemetryCharts({
           name: "Δ LR Ride Height",
           type: "line",
           showSymbol: false,
-          data: diffSeries(traces.lr_rh_sim_mm, traces.lr_rh_base_mm),
+          data: diffSeries(traces.lr_rh_sim_mm, traces.lr_rh_base_mm, units),
           lineStyle: { color: c.accentPrimary, width: 2.2 },
           areaStyle: { color: c.accentPrimarySoft },
         },
@@ -185,12 +200,12 @@ export function TelemetryCharts({
           name: "Δ RR Ride Height",
           type: "line",
           showSymbol: false,
-          data: diffSeries(traces.rr_rh_sim_mm, traces.rr_rh_base_mm),
+          data: diffSeries(traces.rr_rh_sim_mm, traces.rr_rh_base_mm, units),
           lineStyle: { color: c.statusAmber, width: 2.2 },
           markLine: {
             silent: true,
             symbol: "none",
-            label: { color: c.textMuted, formatter: "No Change (0 mm)", position: "insideEndTop" },
+            label: { color: c.textMuted, formatter: `No Change (0 ${lengthUnit})`, position: "insideEndTop" },
             lineStyle: { color: c.textMuted, type: "dashed", width: 1.2 },
             data: [{ yAxis: 0 }],
           },
@@ -203,7 +218,7 @@ export function TelemetryCharts({
           name: "Δ Front Splitter",
           type: "line",
           showSymbol: false,
-          data: diffSeries(traces.cfsr_rh_sim_mm, traces.cfsr_rh_base_mm),
+          data: diffSeries(traces.cfsr_rh_sim_mm, traces.cfsr_rh_base_mm, units),
           lineStyle: { color: c.accentSecondary, width: 2.2 },
           areaStyle: { color: "rgba(45, 115, 220, 0.14)" },
         },
@@ -211,7 +226,7 @@ export function TelemetryCharts({
           name: "Δ LF Ride Height",
           type: "line",
           showSymbol: false,
-          data: diffSeries(traces.lf_rh_sim_mm, traces.lf_rh_base_mm),
+          data: diffSeries(traces.lf_rh_sim_mm, traces.lf_rh_base_mm, units),
           lineStyle: { color: c.statusGreen, width: 1.6 },
         }
       );
@@ -223,33 +238,33 @@ export function TelemetryCharts({
           name: "LR Base",
           type: "line",
           showSymbol: false,
-          data: traces.lr_rh_base_mm,
+          data: convertSeries(traces.lr_rh_base_mm, units),
           lineStyle: { color: c.accentSecondary, width: 1.5, type: "dashed" },
         },
         {
           name: "LR Sim",
           type: "line",
           showSymbol: false,
-          data: traces.lr_rh_sim_mm,
+          data: convertSeries(traces.lr_rh_sim_mm, units),
           lineStyle: { color: c.accentPrimary, width: 2.2 },
         },
         {
           name: "RR Base",
           type: "line",
           showSymbol: false,
-          data: traces.rr_rh_base_mm,
+          data: convertSeries(traces.rr_rh_base_mm, units),
           lineStyle: { color: c.statusPurple, width: 1.5, type: "dashed" },
         },
         {
           name: "RR Sim",
           type: "line",
           showSymbol: false,
-          data: traces.rr_rh_sim_mm,
+          data: convertSeries(traces.rr_rh_sim_mm, units),
           lineStyle: { color: c.statusAmber, width: 2.2 },
           markLine: {
             silent: true,
             symbol: "none",
-            label: { color: c.statusRed, formatter: "Floor 0 mm", position: "insideEndTop" },
+            label: { color: c.statusRed, formatter: `Floor 0 ${lengthUnit}`, position: "insideEndTop" },
             lineStyle: { color: c.statusRed, type: "dashed", width: 1.2 },
             data: [{ yAxis: 0 }],
           },
@@ -262,35 +277,39 @@ export function TelemetryCharts({
           name: "Splitter Base",
           type: "line",
           showSymbol: false,
-          data: traces.cfsr_rh_base_mm,
+          data: convertSeries(traces.cfsr_rh_base_mm, units),
           lineStyle: { color: c.accentSecondary, width: 1.6, type: "dashed" },
         },
         {
           name: "Splitter Sim",
           type: "line",
           showSymbol: false,
-          data: traces.cfsr_rh_sim_mm,
+          data: convertSeries(traces.cfsr_rh_sim_mm, units),
           lineStyle: { color: c.accentPrimary, width: 2.4 },
           markLine: {
             silent: true,
             symbol: "none",
-            label: { color: c.statusAmber, formatter: "Splitter Stall 2 mm", position: "insideEndTop" },
+            label: {
+              color: c.statusAmber,
+              formatter: units === "standard" ? "Splitter Stall 0.079 in" : "Splitter Stall 2 mm",
+              position: "insideEndTop",
+            },
             lineStyle: { color: c.statusAmber, type: "dashed", width: 1.1 },
-            data: [{ yAxis: 2 }],
+            data: [{ yAxis: convertLengthMm(2, units) }],
           },
         },
         {
           name: "LF Sim",
           type: "line",
           showSymbol: false,
-          data: traces.lf_rh_sim_mm,
+          data: convertSeries(traces.lf_rh_sim_mm, units),
           lineStyle: { color: c.statusGreen, width: 1.5 },
         },
         {
           name: "RF Sim",
           type: "line",
           showSymbol: false,
-          data: traces.rf_rh_sim_mm,
+          data: convertSeries(traces.rf_rh_sim_mm, units),
           lineStyle: { color: c.statusPurple, width: 1.5 },
         }
       );
@@ -322,7 +341,7 @@ export function TelemetryCharts({
     },
     yAxis: {
       type: "value",
-      name: chartMode === "delta" ? "Δ mm (+Higher)" : "mm",
+      name: chartMode === "delta" ? `Δ ${lengthUnit} (+Higher)` : lengthUnit,
       nameTextStyle: { color: c.textMuted, fontSize: 11 },
       splitLine: { lineStyle: { color: c.splitLine } },
       axisLabel: { color: c.textMuted, fontSize: 10 },
@@ -406,13 +425,13 @@ export function TelemetryCharts({
   };
 
   // Chart 3: Speed & Rake with Corner Map bands
-  const speedKmh = traces.speed_mps.map((v) => Number((v * 3.6).toFixed(1)));
+  const speedData = traces.speed_mps.map((v) => convertSpeedMps(v, units));
   const speedRakeSeries: echarts.SeriesOption[] = [
     {
-      name: "Speed (km/h)",
+      name: `Speed (${speedUnit})`,
       type: "line",
       showSymbol: false,
-      data: speedKmh,
+      data: speedData,
       lineStyle: { color: c.speedLine, width: 1.5 },
       areaStyle: { color: c.speedArea },
       markArea: {
@@ -423,11 +442,11 @@ export function TelemetryCharts({
   ];
   if (chartMode === "delta") {
     speedRakeSeries.push({
-      name: "Δ Dynamic Rake (mm)",
+      name: `Δ Dynamic Rake (${lengthUnit})`,
       type: "line",
       yAxisIndex: 1,
       showSymbol: false,
-      data: diffSeries(traces.rake_sim_mm, traces.rake_base_mm),
+      data: diffSeries(traces.rake_sim_mm, traces.rake_base_mm, units),
       lineStyle: { color: c.statusGreen, width: 2.1 },
     });
   } else {
@@ -437,7 +456,7 @@ export function TelemetryCharts({
         type: "line",
         yAxisIndex: 1,
         showSymbol: false,
-        data: traces.rake_base_mm,
+        data: convertSeries(traces.rake_base_mm, units),
         lineStyle: { color: c.accentSecondary, width: 1.5, type: "dashed" },
       },
       {
@@ -445,7 +464,7 @@ export function TelemetryCharts({
         type: "line",
         yAxisIndex: 1,
         showSymbol: false,
-        data: traces.rake_sim_mm,
+        data: convertSeries(traces.rake_sim_mm, units),
         lineStyle: { color: c.statusGreen, width: 2 },
       }
     );
@@ -487,14 +506,14 @@ export function TelemetryCharts({
     yAxis: [
       {
         type: "value",
-        name: "km/h",
+        name: speedUnit,
         nameTextStyle: { color: c.textMuted, fontSize: 11 },
         splitLine: { lineStyle: { color: c.splitLine } },
         axisLabel: { color: c.textMuted, fontSize: 10 },
       },
       {
         type: "value",
-        name: chartMode === "delta" ? "Δ Rake (mm)" : "Rake (mm)",
+        name: chartMode === "delta" ? `Δ Rake (${lengthUnit})` : `Rake (${lengthUnit})`,
         nameTextStyle: { color: c.textMuted, fontSize: 11 },
         splitLine: { show: false },
         axisLabel: { color: c.textMuted, fontSize: 10 },
@@ -577,8 +596,10 @@ export function TelemetryCharts({
           >
             <span>
               <strong>Zoomed into {selectedCorner.label}</strong> ({selectedCorner.start_pct.toFixed(1)}%–
-              {selectedCorner.end_pct.toFixed(1)}% • min {selectedCorner.min_speed_kph.toFixed(0)} km/h •{" "}
-              {selectedCorner.peak_lat_g.toFixed(1)}G): {selectedCorner.driver_takeaway}
+              {selectedCorner.end_pct.toFixed(1)}% • min{" "}
+              {formatSpeedKph(selectedCorner.min_speed_kph, units)} •{" "}
+              {selectedCorner.peak_lat_g.toFixed(1)}G):{" "}
+              {localizeUnitsText(selectedCorner.driver_takeaway, units)}
             </span>
             <button type="button" className="btn btn-sm" onClick={onClearCorner}>
               <ZoomOut size={13} /> Reset to Full Lap
@@ -592,7 +613,7 @@ export function TelemetryCharts({
           <h3 className="card-title">
             1.{" "}
             {chartMode === "delta"
-              ? "How Ride Heights & Splitter Move (Change Δ mm)"
+              ? `How Ride Heights & Splitter Move (Change Δ ${lengthUnit})`
               : "Dynamic Ride Heights & Splitter Clearance (Before vs. Simulated)"}
           </h3>
         </div>

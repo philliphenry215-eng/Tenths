@@ -30,10 +30,15 @@ _VAR_HEADER_SIZE = 144
 DEFAULT_V1_CHANNELS: tuple[str, ...] = (
     "SessionTime",
     "Lap",
+    "LapCompleted",
     "LapDist",
     "LapDistPct",
+    "LapCurrentLapTime",
+    "LapLastLapTime",
     "OnPitRoad",
+    "PlayerTrackSurface",
     "Speed",
+    "RPM",
     "Gear",
     "Throttle",
     "Brake",
@@ -144,11 +149,12 @@ def _extract_player_car(driver_info: dict[str, Any]) -> dict[str, Any]:
 def read_ibt(
     path: str | Path,
     channels: Iterable[str] | None = DEFAULT_V1_CHANNELS,
+    compute_hash: bool = True,
 ) -> ParsedIBT:
     """Read header, SessionInfo YAML, and requested 60Hz channels from an .ibt file.
 
     Uses an OS memory map that is closed cleanly before returning so Windows file
-    handles are never held open.
+    handles are never held open. Set compute_hash=False for fast on-demand reads.
     """
     ibt_path = Path(path)
     if not ibt_path.is_file():
@@ -158,7 +164,7 @@ def read_ibt(
     if file_size < _HEADER_SIZE + _DISK_SUBHEADER_SIZE:
         raise ValueError(f"File is too small to be a valid .ibt recording: {ibt_path}")
 
-    file_sha256 = compute_file_sha256(ibt_path)
+    file_sha256 = compute_file_sha256(ibt_path) if compute_hash else ""
 
     with open(ibt_path, "rb") as fh:
         header_bytes = fh.read(_HEADER_SIZE)

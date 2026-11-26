@@ -15,6 +15,7 @@ export interface SessionListItem {
   imported_at: string;
   car_path: string;
   car_name: string;
+  has_physics_profile?: boolean;
   track_name: string;
   track_display_name: string;
   track_temp_c: number | null;
@@ -33,6 +34,9 @@ export interface LapSummaryItem {
   row_count: number;
   duration_sec: number;
   is_clean: boolean;
+  is_official_lap?: boolean;
+  off_track_samples?: number;
+  timing_source?: "iracing_official" | "sf_interpolated" | "tick_span" | string;
   exclusion_reason: string | null;
   min_dist_pct: number;
   max_dist_pct: number;
@@ -127,6 +131,7 @@ export interface BaselineResponse {
     file_name: string;
     car_path: string;
     car_name: string;
+    has_physics_profile?: boolean;
     track_name: string;
     track_display_name: string;
     track_length_km: number | null;
@@ -513,12 +518,56 @@ export interface CompareCandidateSession {
   setup_name: string | null;
 }
 
+export type RunMode = "qualifying" | "race";
+
+export interface StintLapPoint {
+  stint_lap_index: number;
+  lap_number: number;
+  duration_sec: number;
+  fuel_avg_l: number | null;
+  fuel_adjusted_sec: number;
+  mean_us_deg: number;
+  countersteer_bins: number;
+  steer_activity_deg_s: number;
+}
+
+export interface StintAnalysis {
+  clean_lap_count: number;
+  run_classification: "short_run" | "medium_stint" | "long_stint";
+  pace_trend_label: string;
+  pace_delta_early_vs_late_sec: number | null;
+  balance_drift_label: string;
+  balance_drift_us_deg: number | null;
+  countersteer_drift_bins: number | null;
+  short_vs_long_summary: string;
+  tire_snapshot_summary: string;
+  laps: StintLapPoint[];
+}
+
+export interface SpeedExperiment {
+  id: string;
+  priority: number;
+  kind: "fix_leak" | "push_boundary";
+  goal_tag: "Qualifying Peak" | "Race Long-Run" | "Both";
+  title: string;
+  clicks_summary: string;
+  changes: RecommendationChangeItem[];
+  target_values: Record<string, number>;
+  why_faster: string;
+  boundary_warning: string;
+  telemetry_proof: string[];
+  envelope_note: string | null;
+}
+
 export interface EngineerReportResponse {
+  run_mode: RunMode;
+  has_physics_profile: boolean;
   session: {
     id: number;
     file_name: string;
     car_path: string;
     car_name: string;
+    has_physics_profile?: boolean;
     track_name: string;
     track_display_name: string;
     track_length_km: number | null;
@@ -531,6 +580,8 @@ export interface EngineerReportResponse {
   spin_incident_laps: number[];
   headline_verdict: string;
   calibration: CalibrationInfo;
+  stint_analysis: StintAnalysis;
+  experiments: SpeedExperiment[];
   health_checks: HealthCheckItem[];
   recommendations: SetupRecommendation[];
   combined_target_values: Record<string, number>;
@@ -538,4 +589,124 @@ export interface EngineerReportResponse {
   available_compare_sessions: CompareCandidateSession[];
   corners: CornerDiagnosticItem[];
   transfer_memory: TrackTransferMemory;
+}
+
+export interface IbtLapRow {
+  lap_number: number;
+  duration_sec: number;
+  delta_to_best_sec: number | null;
+  is_clean: boolean;
+  is_official_lap: boolean;
+  off_track_samples: number;
+  timing_source: string;
+  status_label: string;
+  exclusion_reason: string | null;
+  fuel_start_l: number | null;
+  fuel_end_l: number | null;
+  fuel_avg_l: number | null;
+  fuel_used_l: number | null;
+  min_speed_mps: number;
+  max_speed_mps: number;
+  live_brake_bias_pct: number | null;
+}
+
+export interface IbtChannelMeta {
+  name: string;
+  unit: string;
+  desc: string;
+  category: string;
+}
+
+export interface IbtSetupSection {
+  id: string;
+  group: string;
+  title: string;
+  items: Array<{ key: string; label: string; value: string }>;
+}
+
+export interface IbtOverviewResponse {
+  session: {
+    id: number;
+    file_name: string;
+    car_path: string;
+    car_name: string;
+    has_physics_profile: boolean;
+    track_name: string;
+    track_display_name: string;
+    track_length_km: number | null;
+    track_temp_c: number | null;
+    air_temp_c: number | null;
+    setup_name: string | null;
+    best_clean_lap_number: number | null;
+    best_clean_lap_time_sec: number | null;
+  };
+  file_meta: {
+    file_name: string;
+    file_available_on_disk: boolean;
+    tick_rate: number;
+    record_count: number;
+    variable_count: number;
+  };
+  laps: IbtLapRow[];
+  stint_dropoff: Array<{
+    stint_lap_index: number;
+    lap_number: number;
+    duration_sec: number;
+    fuel_adjusted_sec: number;
+    delta_from_lap1_sec: number;
+    fuel_avg_l: number | null;
+    max_speed_mps: number;
+  }>;
+  presets: Array<{ id: string; label: string; channels: string[] }>;
+  channels_catalog: IbtChannelMeta[];
+  setup_sections: IbtSetupSection[];
+}
+
+export interface IbtChannelSeries {
+  name: string;
+  unit: string;
+  desc: string;
+  values: number[];
+  min: number;
+  max: number;
+  mean: number;
+}
+
+export interface IbtLapChannelsResponse {
+  session_id: number;
+  lap_number: number;
+  duration_sec: number;
+  lap_dist_pct: number[];
+  elapsed_sec: number[];
+  channels: Record<string, IbtChannelSeries>;
+}
+
+export interface IbtOverlayResponse {
+  lap_dist_pct: number[];
+  time_delta_sec: number[];
+  total_delta_sec: number;
+  base: {
+    session_id: number;
+    file_name: string;
+    car_name: string;
+    track_display_name: string;
+    lap_number: number;
+    duration_sec: number;
+    channels: Record<string, IbtChannelSeries>;
+  };
+  comp: {
+    session_id: number;
+    file_name: string;
+    car_name: string;
+    track_display_name: string;
+    lap_number: number;
+    duration_sec: number;
+    channels: Record<string, IbtChannelSeries>;
+  };
+  setup_diffs: Array<{
+    key: string;
+    label: string;
+    base_value: string;
+    comp_value: string;
+  }>;
 }

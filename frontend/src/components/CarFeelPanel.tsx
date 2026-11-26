@@ -1,17 +1,29 @@
 import { Compass, Gauge } from "lucide-react";
 import type { PhaseBalanceSummary, SimulateResponse } from "../types/api";
+import { formatLengthMm, localizeUnitsText, type UnitSystem } from "../utils/units";
 
 interface CarFeelPanelProps {
   simData: SimulateResponse;
+  units: UnitSystem;
 }
 
-const METER_ROWS: ReadonlyArray<{ key: string; title: string; subtitle: string }> = [
-  { key: "entry", title: "Entry", subtitle: "Braking & turn-in" },
-  { key: "mid", title: "Mid-Corner", subtitle: "Apex balance" },
-  { key: "exit", title: "Exit", subtitle: "On throttle" },
-  { key: "low_speed", title: "Slow Corners", subtitle: "Mechanical grip (<140 km/h)" },
-  { key: "high_speed", title: "Fast Corners", subtitle: "Aero grip (140+ km/h)" },
-];
+function getMeterRows(units: UnitSystem): ReadonlyArray<{ key: string; title: string; subtitle: string }> {
+  return [
+    { key: "entry", title: "Entry", subtitle: "Braking & turn-in" },
+    { key: "mid", title: "Mid-Corner", subtitle: "Apex balance" },
+    { key: "exit", title: "Exit", subtitle: "On throttle" },
+    {
+      key: "low_speed",
+      title: "Slow Corners",
+      subtitle: units === "standard" ? "Mechanical grip (<87 mph)" : "Mechanical grip (<140 km/h)",
+    },
+    {
+      key: "high_speed",
+      title: "Fast Corners",
+      subtitle: units === "standard" ? "Aero grip (87+ mph)" : "Aero grip (140+ km/h)",
+    },
+  ];
+}
 
 function degToTrackPct(usDeg: number): number {
   const maxRange = 1.5;
@@ -31,9 +43,10 @@ function formatFeelLabel(phase: PhaseBalanceSummary): string {
   return `${phase.feel_strength} • More ${dir}`;
 }
 
-export function CarFeelPanel({ simData }: CarFeelPanelProps) {
+export function CarFeelPanel({ simData, units }: CarFeelPanelProps) {
   const { aero_summary: aero, balance_summary: bal, garage_change_sheet: sheet } = simData;
   const hasChanges = sheet.changes.length > 0;
+  const meterRows = getMeterRows(units);
 
   const hsRearBase = 0.5 * (aero.hs_avg_lr_base_mm + aero.hs_avg_rr_base_mm);
   const hsRearSim = 0.5 * (aero.hs_avg_lr_sim_mm + aero.hs_avg_rr_sim_mm);
@@ -47,7 +60,7 @@ export function CarFeelPanel({ simData }: CarFeelPanelProps) {
 
   return (
     <section className="card" aria-label="Car Feel & Setup Verdict">
-      <div className={`verdict-banner ${hasChanges ? "active" : ""}`}>
+      <div className={`verdict-banner ${hasChanges ? "active" : ""}`} style={{ display: "block" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0.5rem" }}>
           <span className="kpi-label" style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem" }}>
             <Compass size={14} /> How These Clicks Change The Car
@@ -57,10 +70,10 @@ export function CarFeelPanel({ simData }: CarFeelPanelProps) {
               simData.calibration.status === "uncalibrated" ? "badge-blue" : "badge-green"
             }`}
           >
-            {simData.calibration.badge}
+            {localizeUnitsText(simData.calibration.badge, units)}
           </span>
         </div>
-        <p className="verdict-text">{simData.overall_verdict}</p>
+        <p className="verdict-text">{localizeUnitsText(simData.overall_verdict, units)}</p>
       </div>
 
       {/* Platform & Clearance Quick Strip */}
@@ -68,20 +81,25 @@ export function CarFeelPanel({ simData }: CarFeelPanelProps) {
         <div className="kpi-tile">
           <div className="kpi-label">High-Speed Rear Height</div>
           <div className="kpi-value num">
-            {dHsRear >= 0 ? `+${dHsRear.toFixed(2)}` : dHsRear.toFixed(2)} mm
+            {formatLengthMm(dHsRear, units, { signed: true, metricDecimals: 2 })}
           </div>
           <div className="kpi-sub">
-            {hsRearBase.toFixed(1)} → {hsRearSim.toFixed(1)} mm avg above 234 km/h
+            {formatLengthMm(hsRearBase, units, { withUnit: false })} →{" "}
+            {formatLengthMm(hsRearSim, units)} avg above {units === "standard" ? "145 mph" : "234 km/h"}
           </div>
         </div>
 
         <div className="kpi-tile">
           <div className="kpi-label">High-Speed Front &amp; Splitter</div>
           <div className="kpi-value num">
-            {dHsFront >= 0 ? `+${dHsFront.toFixed(2)}` : dHsFront.toFixed(2)} mm
+            {formatLengthMm(dHsFront, units, { signed: true, metricDecimals: 2 })}
           </div>
           <div className="kpi-sub">
-            Min splitter: <span className="num">{aero.min_cfsr_base_mm.toFixed(1)} → {aero.min_cfsr_sim_mm.toFixed(1)} mm</span>
+            Min splitter:{" "}
+            <span className="num">
+              {formatLengthMm(aero.min_cfsr_base_mm, units, { withUnit: false })} →{" "}
+              {formatLengthMm(aero.min_cfsr_sim_mm, units)}
+            </span>
           </div>
         </div>
 
@@ -94,7 +112,11 @@ export function CarFeelPanel({ simData }: CarFeelPanelProps) {
             {curedBottoming && <span className="badge badge-green">Cured</span>}
           </div>
           <div className="kpi-sub">
-            Min RR clearance: <span className="num">{aero.min_rr_base_mm.toFixed(1)} → {aero.min_rr_sim_mm.toFixed(1)} mm</span>
+            Min RR clearance:{" "}
+            <span className="num">
+              {formatLengthMm(aero.min_rr_base_mm, units, { withUnit: false })} →{" "}
+              {formatLengthMm(aero.min_rr_sim_mm, units)}
+            </span>
           </div>
         </div>
 
@@ -136,7 +158,7 @@ export function CarFeelPanel({ simData }: CarFeelPanelProps) {
         </div>
 
         <div className="feel-meters-list">
-          {METER_ROWS.map((row) => {
+          {meterRows.map((row) => {
             const p = bal.phases[row.key];
             if (!p) return null;
             const basePct = degToTrackPct(p.baseline_us_deg);

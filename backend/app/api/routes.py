@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
-from app.cars import CanonicalGT3Setup, get_car_adapter, list_car_adapters
+from app.cars import CanonicalGT3Setup, get_car_adapter, has_dedicated_adapter, list_car_adapters
 from app.db import (
     get_active_calibration,
     get_lap_with_profile,
@@ -32,6 +32,12 @@ from app.physics import (
     refresh_track_profile_for_session,
     run_rsi_calibration,
     run_simulation,
+)
+from app.services import (
+    get_ibt_lap_channels,
+    get_ibt_lap_overlay,
+    get_ibt_overview,
+    refresh_stale_sessions_timing,
 )
 
 router = APIRouter(prefix="/api", tags=["tenths"])
@@ -75,9 +81,10 @@ def _ingest_ibt_file(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    car_path = str(ibt.player_car_info.get("CarPath") or "")
+    car_path = str(ibt.player_car_info.get("CarPath") or "").strip()
     car_id_raw = ibt.player_car_info.get("CarID")
     car_id = int(car_id_raw) if car_id_raw is not None else None
+    has_profile = has_dedicated_adapter(car_path=car_path, car_id=car_id)
     adapter = get_car_adapter(car_path=car_path, car_id=car_id)
 
     initial_setup = adapter.extract_setup(ibt.car_setup, ibt.driver_info)
@@ -92,6 +99,10 @@ def _ingest_ibt_file(
         ibt.driver_info,
         live_brake_bias_pct=live_bias,
     )
+    if car_path:
+        final_setup.car_path = car_path.lower()
+    if ibt.player_car_info.get("CarScreenName"):
+        final_setup.car_name = str(ibt.player_car_info["CarScreenName"])
 
     session_id, already_existed = upsert_session_with_laps(
         ibt=ibt,
@@ -99,6 +110,8 @@ def _ingest_ibt_file(
         laps=laps,
         force_reimport=force_reimport,
         display_file_name=display_file_name,
+        car_path_override=car_path.lower() if car_path else None,
+        has_physics_profile=has_profile,
     )
     refresh_track_profile_for_session(session_id)
     session = get_session(session_id)
@@ -109,6 +122,7 @@ def _ingest_ibt_file(
         "file_name": session["file_name"],
         "car_path": session["car_path"],
         "car_name": session["car_name"],
+        "has_physics_profile": bool(session.get("has_physics_profile", True)),
         "track_name": session["track_name"],
         "track_display_name": session["track_display_name"],
         "clean_lap_count": session["clean_lap_count"],
@@ -416,7 +430,8 @@ async def upload_session(
 
 @router.get("/sessions")
 def get_sessions() -> dict[str, Any]:
-    """List all imported .ibt sessions."""
+    """List all imported .ibt sessions (auto-upgrading stale timing rows on first load)."""
+    refresh_stale_sessions_timing()
     sessions = list_sessions()
     summaries = []
     for s in sessions:
@@ -427,6 +442,7 @@ def get_sessions() -> dict[str, Any]:
                 "imported_at": s["imported_at"],
                 "car_path": s["car_path"],
                 "car_name": s["car_name"],
+                "has_physics_profile": bool(s.get("has_physics_profile", True)),
                 "track_name": s["track_name"],
                 "track_display_name": s["track_display_name"],
                 "track_temp_c": s["track_temp_c"],
@@ -551,6 +567,7 @@ def get_session_baseline(
             "file_name": session["file_name"],
             "car_path": session["car_path"],
             "car_name": session["car_name"],
+            "has_physics_profile": bool(session.get("has_physics_profile", True)),
             "track_name": session["track_name"],
             "track_display_name": session["track_display_name"],
             "track_length_km": session["track_length_km"],
@@ -658,14 +675,57 @@ def get_session_engineer_report(
     lap_number: int | None = Query(default=None, description="Specific lap number to audit"),
     compare_session_id: int | None = Query(default=None, description="Prior session ID for Setup-vs-Driver debrief"),
     target_archetype: str | None = Query(default=None, description="Upcoming track style for cross-track transfer guidance"),
+    run_mode: str = Query(default="race", description="Target run mode: 'qualifying' (2-lap peak) or 'race' (long-run pace)"),
 ) -> dict[str, Any]:
-    """Run Phase 4 Race Engineer telemetry audit, Setup-vs-Driver debrief, click advisor, and cross-track memory."""
+    """Run Find Speed coaching audit, Q vs Race experiments, Setup-vs-Driver debrief, and track memory."""
+    mode = "qualifying" if run_mode.lower().startswith("q") else "race"
     report = build_engineer_report(
         session_id=session_id,
         lap_number=lap_number,
         compare_session_id=compare_session_id,
         target_archetype=target_archetype,
+        run_mode=mode,
     )
     if report is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id} or its laps could not be found")
     return report.model_dump()
+
+
+@router.get("/sessions/{session_id}/ibt/overview")
+def get_ibt_reader_overview(session_id: int) -> dict[str, Any]:
+    """Complete IBT Reader overview: exact MoTeC/iRacing lap table, stint drop-off, channel catalog, and full YAML setup."""
+    data = get_ibt_overview(session_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    return data
+
+
+@router.get("/sessions/{session_id}/ibt/channels")
+def get_ibt_reader_channels(
+    session_id: int,
+    lap_number: int = Query(..., description="Lap number to inspect"),
+    channels: str = Query(default="Speed,Throttle,Brake,SteeringWheelAngle", description="Comma-separated .ibt channel names"),
+    points: int = Query(default=1000, ge=200, le=2000),
+) -> dict[str, Any]:
+    """Extract arbitrary 60Hz .ibt channels for a lap on-demand (up to 8 channels)."""
+    ch_list = [c.strip() for c in channels.split(",") if c.strip()]
+    data = get_ibt_lap_channels(session_id, lap_number, ch_list, points=points)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} or Lap {lap_number} not found")
+    return data
+
+
+@router.get("/ibt/overlay")
+def get_ibt_reader_overlay(
+    base_session_id: int = Query(..., description="Lap A session ID"),
+    base_lap: int = Query(..., description="Lap A lap number"),
+    comp_session_id: int = Query(..., description="Lap B session ID"),
+    comp_lap: int = Query(..., description="Lap B lap number"),
+    channels: str = Query(default="Speed,Throttle,Brake,SteeringWheelAngle", description="Comma-separated channels to overlay"),
+) -> dict[str, Any]:
+    """Overlay any two laps (same stint or two different .ibt files) with exact Time Delta trace and setup diffs."""
+    ch_list = [c.strip() for c in channels.split(",") if c.strip()]
+    data = get_ibt_lap_overlay(base_session_id, base_lap, comp_session_id, comp_lap, channel_names=ch_list)
+    if data is None:
+        raise HTTPException(status_code=404, detail="One or both laps could not be found for overlay comparison")
+    return data

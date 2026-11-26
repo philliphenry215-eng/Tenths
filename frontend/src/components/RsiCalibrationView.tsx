@@ -2,10 +2,17 @@ import { BrainCircuit, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useId, useState } from "react";
 import { fetchCalibrationStatus, runCalibrationApi } from "../api/client";
 import type { CalibrateRunResponse, CalibrationStatusResponse } from "../types/api";
+import {
+  formatLengthMm,
+  formatSetupParamByKey,
+  localizeUnitsText,
+  type UnitSystem,
+} from "../utils/units";
 
 interface RsiCalibrationViewProps {
   carPath: string;
   trackName?: string;
+  units: UnitSystem;
   onCalibrated: () => void;
 }
 
@@ -19,7 +26,7 @@ const MULT_LABELS: Record<string, string> = {
   diff_preload_scale: "Diff Preload Sensitivity",
 };
 
-export function RsiCalibrationView({ carPath, trackName, onCalibrated }: RsiCalibrationViewProps) {
+export function RsiCalibrationView({ carPath, trackName, units, onCalibrated }: RsiCalibrationViewProps) {
   const [status, setStatus] = useState<CalibrationStatusResponse | null>(null);
   const [running, setRunning] = useState(false);
   const [lastRun, setLastRun] = useState<CalibrateRunResponse | null>(null);
@@ -79,7 +86,7 @@ export function RsiCalibrationView({ carPath, trackName, onCalibrated }: RsiCali
         {error && <div className="alert-box alert-red">{error}</div>}
         {lastRun && (
           <div className={`alert-box ${lastRun.accepted ? "alert-green" : "alert-amber"}`}>
-            {lastRun.summary}
+            {localizeUnitsText(lastRun.summary, units)}
           </div>
         )}
 
@@ -89,7 +96,7 @@ export function RsiCalibrationView({ carPath, trackName, onCalibrated }: RsiCali
               <div className="kpi-label">Active Tier ({trackName ?? "Global"})</div>
               <div style={{ marginTop: "0.25rem" }}>
                 <span className={`badge ${status.active.status === "uncalibrated" ? "badge-blue" : "badge-green"}`}>
-                  {status.active.badge}
+                  {localizeUnitsText(status.active.badge, units)}
                 </span>
               </div>
             </div>
@@ -97,7 +104,7 @@ export function RsiCalibrationView({ carPath, trackName, onCalibrated }: RsiCali
               <div className="kpi-label">Car-Global Tier</div>
               <div style={{ marginTop: "0.25rem" }}>
                 <span className={`badge ${status.car_global.status === "uncalibrated" ? "badge-blue" : "badge-green"}`}>
-                  {status.car_global.badge}
+                  {localizeUnitsText(status.car_global.badge, units)}
                 </span>
               </div>
             </div>
@@ -163,10 +170,10 @@ export function RsiCalibrationView({ carPath, trackName, onCalibrated }: RsiCali
                       {key}
                     </th>
                     <td data-label="Min Observed" className="num">
-                      {b.min_observed}
+                      {formatSetupParamByKey(b.min_observed, key, units)}
                     </td>
                     <td data-label="Max Observed" className="num">
-                      {b.max_observed}
+                      {formatSetupParamByKey(b.max_observed, key, units)}
                     </td>
                     <td data-label="Sessions Seen" className="num">
                       {b.session_count}
@@ -204,14 +211,24 @@ export function RsiCalibrationView({ carPath, trackName, onCalibrated }: RsiCali
                       #{a.base_session_id} → #{a.target_session_id}
                     </td>
                     <td data-label="RH RMSE Before → After" className="num">
-                      {a.pred_rh_rmse_before_mm?.toFixed(3) ?? "—"} → {a.pred_rh_rmse_after_mm?.toFixed(3) ?? "—"} mm
+                      {a.pred_rh_rmse_before_mm != null
+                        ? formatLengthMm(a.pred_rh_rmse_before_mm, units, { metricDecimals: 3, withUnit: false })
+                        : "—"}{" "}
+                      →{" "}
+                      {a.pred_rh_rmse_after_mm != null
+                        ? formatLengthMm(a.pred_rh_rmse_after_mm, units, { metricDecimals: 3 })
+                        : "—"}
                     </td>
                     <td data-label="Status">
                       <span className={`badge ${a.accepted ? "badge-green" : "badge-red"}`}>
                         {a.accepted ? "Accepted" : "Rejected"}
                       </span>
                     </td>
-                    <td data-label="Notes">{a.rejection_reason ?? `Saved calibration v${a.calibration_version}`}</td>
+                    <td data-label="Notes">
+                      {a.rejection_reason
+                        ? localizeUnitsText(a.rejection_reason, units)
+                        : `Saved calibration v${a.calibration_version}`}
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -4,6 +4,7 @@ import type {
   ObservedBound,
   SetupParameterSpec,
 } from "../types/api";
+import { formatSetupParam, type UnitSystem } from "../utils/units";
 import { SetupCoachTip } from "./SetupCoachTip";
 
 interface VirtualGaragePanelProps {
@@ -12,6 +13,7 @@ interface VirtualGaragePanelProps {
   specs: SetupParameterSpec[];
   observedBounds: Record<string, ObservedBound>;
   useCalibration: boolean;
+  units: UnitSystem;
   onToggleCalibration: (val: boolean) => void;
   onChangeValue: (key: string, nextVal: number) => void;
   onResetAll: () => void;
@@ -24,17 +26,13 @@ const CATEGORY_ORDER = [
   "Brakes & Diff",
 ];
 
-function formatNumber(val: number, step: number): string {
-  const decimals = step < 1 ? 1 : 0;
-  return val.toFixed(decimals);
-}
-
 export function VirtualGaragePanel({
   baseSetup,
   targetValues,
   specs,
   observedBounds,
   useCalibration,
+  units,
   onToggleCalibration,
   onChangeValue,
   onResetAll,
@@ -107,7 +105,7 @@ export function VirtualGaragePanel({
                   <div className="knob-top">
                     <div className="knob-label-wrap">
                       <span className="knob-label">{spec.label}</span>
-                      <SetupCoachTip spec={spec} />
+                      <SetupCoachTip spec={spec} units={units} />
                     </div>
                     <div className="knob-controls">
                       <button
@@ -119,7 +117,7 @@ export function VirtualGaragePanel({
                         −
                       </button>
                       <span className="knob-val num">
-                        {formatNumber(curVal, spec.step)} {spec.unit}
+                        {formatSetupParam(curVal, spec.unit, spec.step, units)}
                       </span>
                       <button
                         type="button"
@@ -134,7 +132,7 @@ export function VirtualGaragePanel({
 
                   <div className="knob-meta">
                     <span>
-                      Base: <span className="num">{formatNumber(baseVal, spec.step)}</span>
+                      Base: <span className="num">{formatSetupParam(baseVal, spec.unit, spec.step, units, { withUnit: false })}</span>
                       {spec.key === "effective_brake_bias_pct" &&
                         baseSetup.brake_bias_source === "live_telemetry" &&
                         " (wheel live)"}
@@ -142,7 +140,8 @@ export function VirtualGaragePanel({
                         <>
                           {" • "}Your range:{" "}
                           <span className="num">
-                            {formatNumber(obs.min_observed, spec.step)}–{formatNumber(obs.max_observed, spec.step)}
+                            {formatSetupParam(obs.min_observed, spec.unit, spec.step, units, { withUnit: false })}–
+                            {formatSetupParam(obs.max_observed, spec.unit, spec.step, units, { withUnit: false })}
                           </span>
                         </>
                       )}

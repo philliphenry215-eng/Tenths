@@ -9,7 +9,7 @@ from .base import (
     parse_numeric,
 )
 from .ford_mustang_gt3 import FordMustangGT3Adapter
-from .registry import get_car_adapter, list_car_adapters
+from .registry import get_car_adapter, has_dedicated_adapter, list_car_adapters
 
 __all__ = [
     "CanonicalGT3Setup",
@@ -20,5 +20,6 @@ __all__ = [
     "parse_numeric",
     "FordMustangGT3Adapter",
     "get_car_adapter",
+    "has_dedicated_adapter",
     "list_car_adapters",
 ]

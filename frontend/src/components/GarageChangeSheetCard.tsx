@@ -1,24 +1,39 @@
 import { Check, ClipboardCopy, Printer, Wrench } from "lucide-react";
 import { useId, useState } from "react";
 import type { SimulateResponse } from "../types/api";
+import {
+  formatLengthMm,
+  formatSetupParamByKey,
+  localizeUnitsText,
+  type UnitSystem,
+} from "../utils/units";
 
 interface GarageChangeSheetCardProps {
   simData: SimulateResponse;
   carName: string;
   trackName: string;
+  units: UnitSystem;
 }
 
-function techBadge(status: string): { text: string; cls: string } {
+function techBadge(status: string, units: UnitSystem): { text: string; cls: string } {
   if (status === "verified_from_your_data") {
     return { text: "Verified in your .ibt data", cls: "badge-green" };
   }
   if (status === "likely_fails_tech") {
-    return { text: "Likely fails tech (<50 mm)", cls: "badge-red" };
+    return {
+      text: `Likely fails tech (<${formatLengthMm(50.0, units, { metricDecimals: 0 })})`,
+      cls: "badge-red",
+    };
   }
   return { text: "Check slider in garage", cls: "badge-amber" };
 }
 
-export function GarageChangeSheetCard({ simData, carName, trackName }: GarageChangeSheetCardProps) {
+export function GarageChangeSheetCard({
+  simData,
+  carName,
+  trackName,
+  units,
+}: GarageChangeSheetCardProps) {
   const [copied, setCopied] = useState(false);
   const captionId = useId();
   const { garage_change_sheet: sheet, race_engineer_summary: summary } = simData;
@@ -26,12 +41,25 @@ export function GarageChangeSheetCard({ simData, carName, trackName }: GarageCha
   const handleCopy = async () => {
     const lines = [
       `Tenths Garage Change Sheet — ${carName} @ ${trackName}`,
-      `Mode: ${simData.calibration.badge}`,
+      `Mode: ${localizeUnitsText(simData.calibration.badge, units)}`,
       "",
       ...(sheet.changes.length === 0
         ? ["No setup changes applied."]
-        : sheet.changes.map((c) => `• ${c.instruction}`)),
-      ...(sheet.tech_reminders.length > 0 ? ["", "Tech Reminders:", ...sheet.tech_reminders.map((r) => `- ${r}`)] : []),
+        : sheet.changes.map((c) => {
+            const fromTxt = formatSetupParamByKey(c.from_value, c.key, units);
+            const toTxt = formatSetupParamByKey(c.to_value, c.key, units);
+            const clicks =
+              c.delta_clicks != null
+                ? `${c.delta_clicks > 0 ? "+" : ""}${c.delta_clicks} clicks`
+                : `${c.delta_value > 0 ? "+" : ""}${c.delta_value}`;
+            return `• ${c.label}: ${fromTxt} -> ${toTxt} (${clicks}) — ${localizeUnitsText(
+              c.plain_english_effect,
+              units
+            )}`;
+          })),
+      ...(sheet.tech_reminders.length > 0
+        ? ["", "Tech Reminders:", ...sheet.tech_reminders.map((r) => `- ${localizeUnitsText(r, units)}`)]
+        : []),
     ];
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
@@ -94,7 +122,7 @@ export function GarageChangeSheetCard({ simData, carName, trackName }: GarageCha
               </thead>
               <tbody>
                 {sheet.changes.map((item) => {
-                  const tb = techBadge(item.tech_status);
+                  const tb = techBadge(item.tech_status, units);
                   const clickText =
                     item.delta_clicks != null
                       ? `${item.delta_clicks > 0 ? "+" : ""}${item.delta_clicks}`
@@ -103,11 +131,11 @@ export function GarageChangeSheetCard({ simData, carName, trackName }: GarageCha
                     <tr key={item.key}>
                       <th scope="row">{item.label}</th>
                       <td data-label="Baseline" className="num">
-                        {item.from_value} {item.unit}
+                        {formatSetupParamByKey(item.from_value, item.key, units)}
                       </td>
                       <td data-label="Target" className="num">
                         <strong>
-                          {item.to_value} {item.unit}
+                          {formatSetupParamByKey(item.to_value, item.key, units)}
                         </strong>
                       </td>
                       <td data-label="Clicks" className="num">
@@ -116,7 +144,9 @@ export function GarageChangeSheetCard({ simData, carName, trackName }: GarageCha
                       <td data-label="Tech Check">
                         <span className={`badge ${tb.cls}`}>{tb.text}</span>
                       </td>
-                      <td data-label="Plain-English Effect">{item.plain_english_effect}</td>
+                      <td data-label="Plain-English Effect">
+                        {localizeUnitsText(item.plain_english_effect, units)}
+                      </td>
                     </tr>
                   );
                 })}
@@ -129,7 +159,7 @@ export function GarageChangeSheetCard({ simData, carName, trackName }: GarageCha
           <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem", marginTop: "0.75rem" }}>
             {sheet.tech_reminders.map((msg, idx) => (
               <div key={idx} className="alert-box alert-amber">
-                {msg}
+                {localizeUnitsText(msg, units)}
               </div>
             ))}
           </div>
@@ -143,7 +173,7 @@ export function GarageChangeSheetCard({ simData, carName, trackName }: GarageCha
         </div>
         <ul className="summary-list">
           {summary.map((line, i) => (
-            <li key={i}>{line}</li>
+            <li key={i}>{localizeUnitsText(line, units)}</li>
           ))}
         </ul>
       </section>

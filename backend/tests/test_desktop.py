@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.main import app
 
@@ -60,3 +61,45 @@ def test_desktop_app_headless_smoke(temp_db: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "HEADLESS_SMOKE_OK" in proc.stdout
+
+
+def test_desktop_app_pythonw_null_stdio_smoke(temp_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not _DIST_INDEX.is_file():
+        return
+
+    monkeypatch.setenv("TENTHS_DB_PATH", str(temp_db))
+
+    # 1. Verify simulated pythonw environment (sys.stdout is None and sys.stderr is None)
+    if str(_REPO_ROOT / "backend") not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT / "backend"))
+    import desktop_app
+
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        sys.stdout = None
+        sys.stderr = None
+        rc = desktop_app.main(["--headless-smoke"])
+        assert rc == 0
+    finally:
+        new_out, new_err = sys.stdout, sys.stderr
+        sys.stdout = orig_out
+        sys.stderr = orig_err
+        if new_out not in (None, orig_out):
+            new_out.close()
+        if new_err not in (None, orig_err, new_out):
+            new_err.close()
+
+    # 2. If running on Windows with pythonw.exe present, verify real pythonw.exe launch
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if pythonw.is_file():
+        env = dict(os.environ)
+        env["TENTHS_DB_PATH"] = str(temp_db)
+        proc = subprocess.run(
+            [str(pythonw), str(_REPO_ROOT / "backend" / "desktop_app.py"), "--headless-smoke"],
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr

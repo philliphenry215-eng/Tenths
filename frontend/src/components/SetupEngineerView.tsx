@@ -18,14 +18,64 @@ import type {
   HealthCheckStatus,
   LocalIbtFile,
 } from "../types/api";
+import {
+  formatFuelL,
+  formatLengthMm,
+  formatSetupParam,
+  formatSpeedKph,
+  formatTempC,
+  formatTempDeltaC,
+  localizeUnitsText,
+  type UnitSystem,
+} from "../utils/units";
 
 interface SetupEngineerViewProps {
   sessionId: number | null;
   lapNumber?: number;
   localFiles: LocalIbtFile[];
   busyImport: boolean;
+  units: UnitSystem;
   onImportPath: (filePath: string) => Promise<void>;
   onApplyToGarage: (sessionId: number, lapNumber: number, targetValues: Record<string, number>) => void;
+}
+
+function stepForSetupChange(unit: string, fromVal: number, toVal: number): number {
+  if (unit === "%" || (unit === "mm" && (!Number.isInteger(fromVal) || !Number.isInteger(toVal)))) {
+    return 0.1;
+  }
+  return 1;
+}
+
+function formatDebriefContextValue(
+  value: number,
+  unit: string,
+  fromVal: number,
+  toVal: number,
+  units: UnitSystem
+): string {
+  if (unit === "°C") return formatTempC(value, units);
+  if (unit === "L") return formatFuelL(value, units);
+  if (unit) return formatSetupParam(value, unit, stepForSetupChange(unit, fromVal, toVal), units);
+  return String(value);
+}
+
+function formatSnapshotPair(
+  frontRaw: unknown,
+  rearRaw: unknown,
+  kind: "spring" | "bump",
+  units: UnitSystem
+): string {
+  const f = typeof frontRaw === "number" ? frontRaw : null;
+  const r = typeof rearRaw === "number" ? rearRaw : null;
+  if (f == null && r == null) return "—/—";
+  if (kind === "spring") {
+    const fStr = f != null ? formatSetupParam(f, "N/mm", 5, units, { withUnit: false }) : "—";
+    const rStr = r != null ? formatSetupParam(r, "N/mm", 5, units) : "—";
+    return `${fStr}/${rStr}`;
+  }
+  const fStr = f != null ? formatLengthMm(f, units, { metricDecimals: 0, withUnit: false }) : "—";
+  const rStr = r != null ? formatLengthMm(r, units, { metricDecimals: 0 }) : "—";
+  return `${fStr}/${rStr}`;
 }
 
 function statusMeta(status: HealthCheckStatus): {
@@ -60,6 +110,7 @@ export function SetupEngineerView({
   lapNumber,
   localFiles,
   busyImport,
+  units,
   onImportPath,
   onApplyToGarage,
 }: SetupEngineerViewProps) {
@@ -93,10 +144,12 @@ export function SetupEngineerView({
       controller.signal
     )
       .then((res) => {
+        if (controller.signal.aborted) return;
+        setError(null);
         setReport(res);
       })
       .catch((err: unknown) => {
-        if ((err as { name?: string })?.name === "AbortError") return;
+        if (controller.signal.aborted || (err as { name?: string })?.name === "AbortError") return;
         setError(err instanceof Error ? err.message : "Failed to run Setup Engineer audit.");
       })
       .finally(() => {
@@ -191,9 +244,9 @@ export function SetupEngineerView({
                     Lap {report.selected_lap.lap_number} ({formatLapTime(report.selected_lap.duration_sec)})
                   </strong>
                   {report.selected_lap.fuel_avg_l != null &&
-                    ` • Fuel ${report.selected_lap.fuel_avg_l.toFixed(1)} L`}
+                    ` • Fuel ${formatFuelL(report.selected_lap.fuel_avg_l, units)}`}
                   {report.session.track_temp_c != null &&
-                    ` • Track ${report.session.track_temp_c.toFixed(1)}°C`}
+                    ` • Track ${formatTempC(report.session.track_temp_c, units)}`}
                   {report.session.setup_name && ` • Setup: ${report.session.setup_name}`}
                 </p>
               </div>
@@ -212,7 +265,7 @@ export function SetupEngineerView({
 
             <div className="verdict-banner" style={{ marginBottom: 0 }}>
               <Sparkles size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />
-              <span>{report.headline_verdict}</span>
+              <span>{localizeUnitsText(report.headline_verdict, units)}</span>
             </div>
           </section>
 
@@ -259,17 +312,17 @@ export function SetupEngineerView({
                     </header>
 
                     <div className="eng-card-body">
-                      <div className="eng-clicks-pill num">{rec.clicks_summary}</div>
+                      <div className="eng-clicks-pill num">{localizeUnitsText(rec.clicks_summary, units)}</div>
                       <p style={{ margin: "0.45rem 0 0", fontSize: "0.84rem", lineHeight: 1.45 }}>
-                        {rec.why_plain_english}
+                        {localizeUnitsText(rec.why_plain_english, units)}
                       </p>
                       <ul className="eng-proof-list">
                         {rec.telemetry_proof.map((pt, i) => (
-                          <li key={i}>{pt}</li>
+                          <li key={i}>{localizeUnitsText(pt, units)}</li>
                         ))}
                       </ul>
                       <p style={{ margin: "0.35rem 0 0", fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                        <strong>Trade-off:</strong> {rec.expected_tradeoff}
+                        <strong>Trade-off:</strong> {localizeUnitsText(rec.expected_tradeoff, units)}
                       </p>
                     </div>
 
@@ -313,7 +366,7 @@ export function SetupEngineerView({
                 </div>
                 <div className="eng-scorecard-grid" style={{ marginBottom: "1rem" }}>
                   {attentionChecks.map((item) => (
-                    <HealthCard key={item.key} item={item} />
+                    <HealthCard key={item.key} item={item} units={units} />
                   ))}
                 </div>
               </>
@@ -327,7 +380,7 @@ export function SetupEngineerView({
                 </div>
                 <div className="eng-scorecard-grid">
                   {optimizedChecks.map((item) => (
-                    <HealthCard key={item.key} item={item} />
+                    <HealthCard key={item.key} item={item} units={units} />
                   ))}
                 </div>
               </>
@@ -401,14 +454,20 @@ export function SetupEngineerView({
                       {formatSigned(report.debrief.fuel_adjusted_delta_sec, "s", 3)}
                     </div>
                     <div className="kpi-sub">
-                      Fuel diff: {formatSigned(report.debrief.fuel_delta_l, " L", 1)} (~0.025s/L normalized)
+                      Fuel diff:{" "}
+                      {report.debrief.fuel_delta_l != null
+                        ? formatFuelL(report.debrief.fuel_delta_l, units, { signed: true, decimals: 1 })
+                        : "—"}{" "}
+                      ({localizeUnitsText("~0.025s/L normalized", units)})
                     </div>
                   </div>
 
                   <div className="kpi-tile">
                     <div className="kpi-label">Track Temp Delta</div>
                     <div className="kpi-value num">
-                      {formatSigned(report.debrief.track_temp_delta_c, "°C", 1)}
+                      {report.debrief.track_temp_delta_c != null
+                        ? formatTempDeltaC(report.debrief.track_temp_delta_c, units, { decimals: 1 })
+                        : "—"}
                     </div>
                     <div className="kpi-sub">
                       vs {report.debrief.compare_file_name} (Lap {report.debrief.compare_lap_number})
@@ -417,7 +476,8 @@ export function SetupEngineerView({
                 </div>
 
                 <div className="alert-box alert-blue" style={{ marginBottom: "0.85rem" }}>
-                  <strong>Debrief Verdict:</strong> {report.debrief.setup_vs_driver_verdict}
+                  <strong>Debrief Verdict:</strong>{" "}
+                  {localizeUnitsText(report.debrief.setup_vs_driver_verdict, units)}
                 </div>
 
                 {(report.debrief.v1_setup_changes.length > 0 ||
@@ -427,15 +487,27 @@ export function SetupEngineerView({
                       Garage &amp; In-Car Changes Made Between Sessions
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem" }}>
-                      {report.debrief.v1_setup_changes.map((d) => (
-                        <span key={d.key} className="badge badge-neutral num">
-                          {d.label}: {d.from_value} → {d.to_value} {d.unit} (
-                          {d.delta_value > 0 ? `+${d.delta_value}` : d.delta_value})
-                        </span>
-                      ))}
+                      {report.debrief.v1_setup_changes.map((d) => {
+                        const step = stepForSetupChange(d.unit, d.from_value, d.to_value);
+                        return (
+                          <span key={d.key} className="badge badge-neutral num">
+                            {d.label}:{" "}
+                            {formatSetupParam(d.from_value, d.unit, step, units, { withUnit: false })} →{" "}
+                            {formatSetupParam(d.to_value, d.unit, step, units)} (
+                            {formatSetupParam(d.delta_value, d.unit, step, units, {
+                              signed: true,
+                              withUnit: false,
+                            })}
+                            )
+                          </span>
+                        );
+                      })}
                       {report.debrief.v2_context_changes.map((d) => (
                         <span key={d.key} className="badge badge-blue num">
-                          {d.label}: {d.from_value} → {d.to_value}
+                          {d.label}:{" "}
+                          {formatDebriefContextValue(d.from_value, d.unit, d.from_value, d.to_value, units)}{" "}
+                          →{" "}
+                          {formatDebriefContextValue(d.to_value, d.unit, d.from_value, d.to_value, units)}
                         </span>
                       ))}
                     </div>
@@ -447,7 +519,7 @@ export function SetupEngineerView({
                     <div className="kpi-label">What Improved</div>
                     <ul>
                       {report.debrief.what_improved.map((txt, idx) => (
-                        <li key={idx}>{txt}</li>
+                        <li key={idx}>{localizeUnitsText(txt, units)}</li>
                       ))}
                     </ul>
                   </div>
@@ -455,7 +527,7 @@ export function SetupEngineerView({
                     <div className="kpi-label">Side Effects / Driver Factors</div>
                     <ul>
                       {report.debrief.side_effects.map((txt, idx) => (
-                        <li key={idx}>{txt}</li>
+                        <li key={idx}>{localizeUnitsText(txt, units)}</li>
                       ))}
                     </ul>
                   </div>
@@ -501,8 +573,20 @@ export function SetupEngineerView({
                             {formatSigned(c.dt_delta_sec, "s", 2)}
                           </td>
                           <td data-label="Min / Exit Δ" className="num">
-                            {formatSigned(c.min_speed_delta_kph, "", 1)} /{" "}
-                            {formatSigned(c.exit_speed_delta_kph, " km/h", 1)}
+                            {c.min_speed_delta_kph != null
+                              ? formatSpeedKph(c.min_speed_delta_kph, units, {
+                                  signed: true,
+                                  decimals: 1,
+                                  withUnit: false,
+                                })
+                              : "—"}{" "}
+                            /{" "}
+                            {c.exit_speed_delta_kph != null
+                              ? formatSpeedKph(c.exit_speed_delta_kph, units, {
+                                  signed: true,
+                                  decimals: 1,
+                                })
+                              : "—"}
                           </td>
                           <td data-label="Balance Δ" className="num">
                             {c.base_us_deg.toFixed(2)}° ({formatSigned(c.us_delta_deg, "°", 2)})
@@ -540,7 +624,7 @@ export function SetupEngineerView({
                 </p>
               </div>
               <span className="badge badge-blue">
-                {report.transfer_memory.car_global_calibration.badge}
+                {localizeUnitsText(report.transfer_memory.car_global_calibration.badge, units)}
               </span>
             </div>
 
@@ -560,7 +644,11 @@ export function SetupEngineerView({
                 <div className="eng-fp-metrics">
                   <FingerprintBar
                     label="Top Speed"
-                    valueText={`${report.transfer_memory.current_fingerprint.metrics.max_speed_kph.toFixed(0)} km/h`}
+                    valueText={formatSpeedKph(
+                      report.transfer_memory.current_fingerprint.metrics.max_speed_kph,
+                      units,
+                      { decimals: 0 }
+                    )}
                     pct={Math.min(100, (report.transfer_memory.current_fingerprint.metrics.max_speed_kph / 310) * 100)}
                   />
                   <FingerprintBar
@@ -580,7 +668,11 @@ export function SetupEngineerView({
                   />
                   <FingerprintBar
                     label="Curb / Bump Severity"
-                    valueText={`${report.transfer_memory.current_fingerprint.metrics.curb_bump_severity.toFixed(0)} mm/step`}
+                    valueText={
+                      units === "standard"
+                        ? `${(report.transfer_memory.current_fingerprint.metrics.curb_bump_severity / 25.4).toFixed(2)} in/step`
+                        : `${report.transfer_memory.current_fingerprint.metrics.curb_bump_severity.toFixed(0)} mm/step`
+                    }
                     pct={Math.min(100, report.transfer_memory.current_fingerprint.metrics.curb_bump_severity * 2.5)}
                   />
                 </div>
@@ -590,7 +682,7 @@ export function SetupEngineerView({
                 </div>
                 <ul className="eng-proof-list">
                   {report.transfer_memory.learned_global_lessons.map((lesson, idx) => (
-                    <li key={idx}>{lesson}</li>
+                    <li key={idx}>{localizeUnitsText(lesson, units)}</li>
                   ))}
                 </ul>
               </div>
@@ -636,7 +728,7 @@ export function SetupEngineerView({
                       }}
                     >
                       <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-                        {activeArchetype.description}
+                        {localizeUnitsText(activeArchetype.description, units)}
                       </span>
                       <span className="badge badge-amber num">
                         {activeArchetype.similarity_to_current_pct.toFixed(0)}% match
@@ -648,7 +740,7 @@ export function SetupEngineerView({
                         <div className="kpi-label">Transfers Directly</div>
                         <ul>
                           {activeArchetype.transfers_directly.map((t, idx) => (
-                            <li key={idx}>{t}</li>
+                            <li key={idx}>{localizeUnitsText(t, units)}</li>
                           ))}
                         </ul>
                       </div>
@@ -656,7 +748,7 @@ export function SetupEngineerView({
                         <div className="kpi-label">Re-Tune When You Unload</div>
                         <ul>
                           {activeArchetype.re_tune_on_arrival.map((t, idx) => (
-                            <li key={idx}>{t}</li>
+                            <li key={idx}>{localizeUnitsText(t, units)}</li>
                           ))}
                         </ul>
                       </div>
@@ -683,13 +775,21 @@ export function SetupEngineerView({
                               <span className="num">{formatLapTime(tm.best_lap_time_sec)}</span> •{" "}
                               Springs F/R{" "}
                               <span className="num">
-                                {String(tm.best_setup_snapshot.front_spring_n_mm ?? "—")}/
-                                {String(tm.best_setup_snapshot.rear_spring_n_mm ?? "—")}
+                                {formatSnapshotPair(
+                                  tm.best_setup_snapshot.front_spring_n_mm,
+                                  tm.best_setup_snapshot.rear_spring_n_mm,
+                                  "spring",
+                                  units
+                                )}
                               </span>
                               {" • "}Bump Gap F/R{" "}
                               <span className="num">
-                                {String(tm.best_setup_snapshot.front_bump_gap_mm ?? "—")}/
-                                {String(tm.best_setup_snapshot.rear_bump_gap_mm ?? "—")} mm
+                                {formatSnapshotPair(
+                                  tm.best_setup_snapshot.front_bump_gap_mm,
+                                  tm.best_setup_snapshot.rear_bump_gap_mm,
+                                  "bump",
+                                  units
+                                )}
                               </span>
                               {" • "}ARBs{" "}
                               <span className="num">
@@ -715,7 +815,7 @@ export function SetupEngineerView({
   );
 }
 
-function HealthCard({ item }: { item: HealthCheckItem }) {
+function HealthCard({ item, units }: { item: HealthCheckItem; units: UnitSystem }) {
   const { label, badgeClass, Icon } = statusMeta(item.status);
   return (
     <article className="eng-card eng-health-card" data-status={item.status}>
@@ -723,14 +823,14 @@ function HealthCard({ item }: { item: HealthCheckItem }) {
         <span className={`badge ${badgeClass}`}>
           <Icon size={12} /> {label}
         </span>
-        <span className="eng-metric-chip num">{item.metric_value}</span>
+        <span className="eng-metric-chip num">{localizeUnitsText(item.metric_value, units)}</span>
       </header>
 
       <div className="eng-card-body">
         <h4 className="eng-card-title">{item.title}</h4>
-        <p className="eng-health-headline">{item.headline}</p>
+        <p className="eng-health-headline">{localizeUnitsText(item.headline, units)}</p>
         <p style={{ margin: "0.25rem 0 0", fontSize: "0.8rem", color: "var(--text-muted)", lineHeight: 1.4 }}>
-          {item.explanation}
+          {localizeUnitsText(item.explanation, units)}
         </p>
         {item.affected_corners.length > 0 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: "0.3rem", marginTop: "0.4rem" }}>
@@ -745,11 +845,13 @@ function HealthCard({ item }: { item: HealthCheckItem }) {
       </div>
 
       <details className="eng-details">
-        <summary className="eng-summary">Telemetry evidence &amp; target ({item.target_range})</summary>
+        <summary className="eng-summary">
+          Telemetry evidence &amp; target ({localizeUnitsText(item.target_range, units)})
+        </summary>
         <div className="eng-details-body">
           <ul>
             {item.evidence.map((ev, i) => (
-              <li key={i}>{ev}</li>
+              <li key={i}>{localizeUnitsText(ev, units)}</li>
             ))}
           </ul>
         </div>

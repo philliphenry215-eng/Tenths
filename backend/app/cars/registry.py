@@ -73,6 +73,15 @@ _BY_ID: dict[int, CarProfileAdapter] = {a.car_id: a for a in _ADAPTERS if a.car_
 _FALLBACK = GenericGT3FallbackAdapter()
 
 
+def has_dedicated_adapter(car_path: str | None = None, car_id: int | None = None) -> bool:
+    """Return True when Tenths has a dedicated physics & setup profile for this car."""
+    if car_path and car_path.lower() in _BY_PATH:
+        return True
+    if car_id is not None and car_id in _BY_ID:
+        return True
+    return False
+
+
 def get_car_adapter(car_path: str | None = None, car_id: int | None = None) -> CarProfileAdapter:
     """Return the matching CarProfileAdapter, falling back cleanly for unknown GT3 cars."""
     if car_path and car_path.lower() in _BY_PATH:

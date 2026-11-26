@@ -4,7 +4,11 @@ import type {
   CalibrationStatusResponse,
   CompareResponse,
   EngineerReportResponse,
+  IbtLapChannelsResponse,
+  IbtOverlayResponse,
+  IbtOverviewResponse,
   LocalIbtFile,
+  RunMode,
   SessionListItem,
   SimulateResponse,
 } from "../types/api";
@@ -13,9 +17,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   let resp: Response;
   try {
     resp = await fetch(url, init);
-  } catch {
+  } catch (err: unknown) {
+    if (init?.signal?.aborted || (err as { name?: string })?.name === "AbortError") {
+      throw err;
+    }
     throw new Error(
-      "Could not reach Tenths backend server. Make sure the Python API is running (see start-tenths.ps1)."
+      "Could not reach Tenths backend server. Try closing and reopening Tenths."
     );
   }
   if (!resp.ok) {
@@ -124,6 +131,7 @@ export async function fetchEngineerReport(
     lapNumber?: number;
     compareSessionId?: number;
     targetArchetype?: string;
+    runMode?: RunMode;
   },
   signal?: AbortSignal
 ): Promise<EngineerReportResponse> {
@@ -131,6 +139,45 @@ export async function fetchEngineerReport(
   if (options?.lapNumber != null) params.set("lap_number", String(options.lapNumber));
   if (options?.compareSessionId != null) params.set("compare_session_id", String(options.compareSessionId));
   if (options?.targetArchetype) params.set("target_archetype", options.targetArchetype);
+  if (options?.runMode) params.set("run_mode", options.runMode);
   const qs = params.toString();
   return requestJson(`/api/sessions/${sessionId}/engineer${qs ? `?${qs}` : ""}`, { signal });
+}
+
+export async function fetchIbtOverview(
+  sessionId: number,
+  signal?: AbortSignal
+): Promise<IbtOverviewResponse> {
+  return requestJson(`/api/sessions/${sessionId}/ibt/overview`, { signal });
+}
+
+export async function fetchIbtChannels(
+  sessionId: number,
+  lapNumber: number,
+  channels: string[],
+  signal?: AbortSignal
+): Promise<IbtLapChannelsResponse> {
+  const params = new URLSearchParams({
+    lap_number: String(lapNumber),
+    channels: channels.join(","),
+  });
+  return requestJson(`/api/sessions/${sessionId}/ibt/channels?${params.toString()}`, { signal });
+}
+
+export async function fetchIbtOverlay(
+  baseSessionId: number,
+  baseLap: number,
+  compSessionId: number,
+  compLap: number,
+  channels: string[],
+  signal?: AbortSignal
+): Promise<IbtOverlayResponse> {
+  const params = new URLSearchParams({
+    base_session_id: String(baseSessionId),
+    base_lap: String(baseLap),
+    comp_session_id: String(compSessionId),
+    comp_lap: String(compLap),
+    channels: channels.join(","),
+  });
+  return requestJson(`/api/ibt/overlay?${params.toString()}`, { signal });
 }

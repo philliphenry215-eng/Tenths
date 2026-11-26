@@ -1,10 +1,17 @@
 import { MapPin, ZoomOut } from "lucide-react";
 import type { CornerImpactItem } from "../types/api";
+import {
+  formatLengthMm,
+  formatSpeedKph,
+  localizeUnitsText,
+  type UnitSystem,
+} from "../utils/units";
 
 interface CornerBreakdownBarProps {
   corners: CornerImpactItem[];
   selectedCornerNumber: number | null;
   onSelectCorner: (corner: CornerImpactItem | null) => void;
+  units: UnitSystem;
 }
 
 function cornerFeelBadgeClass(corner: CornerImpactItem): string {
@@ -22,6 +29,7 @@ export function CornerBreakdownBar({
   corners,
   selectedCornerNumber,
   onSelectCorner,
+  units,
 }: CornerBreakdownBarProps) {
   if (corners.length === 0) return null;
 
@@ -61,7 +69,7 @@ export function CornerBreakdownBar({
                   <span>{c.direction}</span>
                 </span>
                 <span className="corner-speed num">
-                  {c.min_speed_kph.toFixed(0)} km/h • {c.peak_lat_g.toFixed(1)}G
+                  {formatSpeedKph(c.min_speed_kph, units)} • {c.peak_lat_g.toFixed(1)}G
                 </span>
               </div>
 
@@ -75,13 +83,12 @@ export function CornerBreakdownBar({
                   </span>
                 ) : Math.abs(c.d_rear_rh_mm) >= 0.3 ? (
                   <span className="badge badge-neutral num" style={{ fontSize: "0.71rem" }}>
-                    Rear {c.d_rear_rh_mm >= 0 ? "+" : ""}
-                    {c.d_rear_rh_mm.toFixed(1)} mm
+                    Rear {formatLengthMm(c.d_rear_rh_mm, units, { signed: true })}
                   </span>
                 ) : null}
               </div>
 
-              <p className="corner-takeaway">{c.driver_takeaway}</p>
+              <p className="corner-takeaway">{localizeUnitsText(c.driver_takeaway, units)}</p>
             </button>
           );
         })}

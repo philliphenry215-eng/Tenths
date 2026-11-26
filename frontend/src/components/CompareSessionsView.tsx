@@ -2,13 +2,33 @@ import { ArrowRight, GitCompare, Sparkles } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { compareSessionsApi } from "../api/client";
 import type { CompareResponse, SessionListItem } from "../types/api";
+import {
+  formatFuelL,
+  formatLengthMm,
+  formatSetupParam,
+  formatTempC,
+  formatTempDeltaC,
+  localizeUnitsText,
+  type UnitSystem,
+} from "../utils/units";
+
+function formatV2ContextValue(raw: unknown, unit: string, units: UnitSystem): string {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (raw == null || raw === "" || !Number.isFinite(num)) {
+    return `${String(raw ?? "")}${unit ? ` ${unit}` : ""}`;
+  }
+  if (unit === "°C") return formatTempC(num, units);
+  if (unit === "L") return formatFuelL(num, units);
+  return formatSetupParam(num, unit, unit === "mm" ? 0.1 : 1, units);
+}
 
 interface CompareSessionsViewProps {
   sessions: SessionListItem[];
+  units: UnitSystem;
   onLoadDiffInGarage: (baseSessionId: number, baseLap: number, targetValues: Record<string, number>) => void;
 }
 
-export function CompareSessionsView({ sessions, onLoadDiffInGarage }: CompareSessionsViewProps) {
+export function CompareSessionsView({ sessions, units, onLoadDiffInGarage }: CompareSessionsViewProps) {
   const [baseId, setBaseId] = useState<number | "">("");
   const [modId, setModId] = useState<number | "">("");
   const [matchFuel, setMatchFuel] = useState(true);
@@ -169,24 +189,28 @@ export function CompareSessionsView({ sessions, onLoadDiffInGarage }: CompareSes
             <div className="kpi-tile">
               <div className="kpi-label">Fuel &amp; Track Temp</div>
               <div className="kpi-value num">
-                {data.baseline.lap.fuel_avg_l?.toFixed(1) ?? "—"}L vs {data.modified.lap.fuel_avg_l?.toFixed(1) ?? "—"}L
+                {data.baseline.lap.fuel_avg_l != null
+                  ? formatFuelL(data.baseline.lap.fuel_avg_l, units)
+                  : "—"}{" "}
+                vs{" "}
+                {data.modified.lap.fuel_avg_l != null
+                  ? formatFuelL(data.modified.lap.fuel_avg_l, units)
+                  : "—"}
               </div>
               <div className="kpi-sub">
-                Temp delta: {data.rsi_pair_eligibility.track_temp_delta_c?.toFixed(1) ?? "0.0"}°C
+                Temp delta:{" "}
+                {formatTempDeltaC(data.rsi_pair_eligibility.track_temp_delta_c ?? 0, units)}
               </div>
             </div>
 
             <div className="kpi-tile">
               <div className="kpi-label">High-Speed Rear RH Delta</div>
               <div className="kpi-value num">
-                LR {Number(data.telemetry_deltas.hs_avg_lr_mm ?? 0) >= 0 ? "+" : ""}
-                {Number(data.telemetry_deltas.hs_avg_lr_mm ?? 0).toFixed(2)} mm / RR{" "}
-                {Number(data.telemetry_deltas.hs_avg_rr_mm ?? 0) >= 0 ? "+" : ""}
-                {Number(data.telemetry_deltas.hs_avg_rr_mm ?? 0).toFixed(2)} mm
+                LR {formatLengthMm(Number(data.telemetry_deltas.hs_avg_lr_mm ?? 0), units, { signed: true, metricDecimals: 2 })} / RR{" "}
+                {formatLengthMm(Number(data.telemetry_deltas.hs_avg_rr_mm ?? 0), units, { signed: true, metricDecimals: 2 })}
               </div>
               <div className="kpi-sub">
-                Min RR Δ: {Number(data.telemetry_deltas.min_rr_mm ?? 0) >= 0 ? "+" : ""}
-                {Number(data.telemetry_deltas.min_rr_mm ?? 0).toFixed(2)} mm
+                Min RR Δ: {formatLengthMm(Number(data.telemetry_deltas.min_rr_mm ?? 0), units, { signed: true, metricDecimals: 2 })}
               </div>
             </div>
 
@@ -201,7 +225,11 @@ export function CompareSessionsView({ sessions, onLoadDiffInGarage }: CompareSes
                   {data.rsi_pair_eligibility.eligible_for_rsi_calibration ? "Eligible for RSI" : "Not Eligible"}
                 </span>
               </div>
-              <div className="kpi-sub">{data.rsi_pair_eligibility.reasons[0]}</div>
+              <div className="kpi-sub">
+                {data.rsi_pair_eligibility.reasons[0]
+                  ? localizeUnitsText(data.rsi_pair_eligibility.reasons[0], units)
+                  : ""}
+              </div>
             </div>
           </div>
 
@@ -228,16 +256,16 @@ export function CompareSessionsView({ sessions, onLoadDiffInGarage }: CompareSes
                     <tr key={d.key}>
                       <th scope="row">{d.label}</th>
                       <td data-label="Session A" className="num">
-                        {d.baseline_value} {d.unit}
+                        {formatSetupParam(d.baseline_value, d.unit, d.unit === "mm" ? 0.1 : 1, units)}
                       </td>
                       <td data-label="Session B" className="num">
-                        {d.modified_value} {d.unit}
+                        {formatSetupParam(d.modified_value, d.unit, d.unit === "mm" ? 0.1 : 1, units)}
                       </td>
                       <td data-label="Change" className="num">
-                        {d.delta_value > 0 ? `+${d.delta_value}` : d.delta_value} {d.unit}
+                        {formatSetupParam(d.delta_value, d.unit, d.unit === "mm" ? 0.1 : 1, units, { signed: true })}
                         {d.delta_clicks != null ? ` (${d.delta_clicks > 0 ? `+${d.delta_clicks}` : d.delta_clicks} clicks)` : ""}
                       </td>
-                      <td data-label="Plain-English Effect">{d.plain_english_effect}</td>
+                      <td data-label="Plain-English Effect">{localizeUnitsText(d.plain_english_effect, units)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -248,7 +276,10 @@ export function CompareSessionsView({ sessions, onLoadDiffInGarage }: CompareSes
               <div className="alert-box alert-blue" style={{ marginTop: "0.75rem" }}>
                 <strong>Other V2/Context Changes Also Present:</strong>{" "}
                 {data.v2_context_diffs
-                  .map((c) => `${c.label}: ${c.baseline} → ${c.modified} ${c.unit}`)
+                  .map(
+                    (c) =>
+                      `${c.label}: ${formatV2ContextValue(c.baseline, c.unit, units)} → ${formatV2ContextValue(c.modified, c.unit, units)}`
+                  )
                   .join(" • ")}
               </div>
             )}

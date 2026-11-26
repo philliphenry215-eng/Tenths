@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -51,8 +52,22 @@ def _wait_for_server(port: int, server_thread: threading.Thread, timeout_sec: fl
     raise TimeoutError(f"Tenths backend server did not become ready on 127.0.0.1:{port} within {timeout_sec:.0f}s.")
 
 
+def _ensure_stdio_for_pythonw() -> None:
+    """Attach a log stream under data/ when pythonw.exe runs without a console (stdout/stderr is None)."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_path = _REPO_ROOT / "data" / "desktop_app.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = log_fh
+    if sys.stderr is None:
+        sys.stderr = log_fh
+
+
 def _notify_user_error(message: str) -> None:
-    print(f"ERROR: {message}", file=sys.stderr)
+    if sys.stderr is not None:
+        print(f"ERROR: {message}", file=sys.stderr)
     if os.name == "nt":
         try:
             import ctypes
@@ -63,6 +78,8 @@ def _notify_user_error(message: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_stdio_for_pythonw()
+
     parser = argparse.ArgumentParser(description="Launch Tenths Desktop App")
     parser.add_argument(
         "--headless-smoke",
@@ -71,25 +88,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
-    if not dist_index.is_file():
-        _notify_user_error(
-            f"Built dashboard not found at {dist_index}.\nRun 'npm.cmd --prefix frontend run build' first."
-        )
-        return 1
-
-    port = _pick_free_port()
-    base_url = f"http://127.0.0.1:{port}"
-    fastapi_app = create_app()
-    config = uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    # Disable uvicorn's signal-handler override so GUI / headless lifecycles terminate cleanly
-    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-
-    server_thread = threading.Thread(target=server.run, name="tenths-uvicorn", daemon=True)
-    server_thread.start()
+    server: uvicorn.Server | None = None
+    server_thread: threading.Thread | None = None
 
     try:
+        dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
+        if not dist_index.is_file():
+            _notify_user_error(
+                f"Built dashboard not found at {dist_index}.\nRun 'npm.cmd --prefix frontend run build' first."
+            )
+            return 1
+
+        port = _pick_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        fastapi_app = create_app()
+        # Disable uvicorn's default formatter setup (calls sys.stdout.isatty()) so pythonw.exe starts cleanly
+        config = uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
+        server = uvicorn.Server(config)
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        server_thread = threading.Thread(target=server.run, name="tenths-uvicorn", daemon=True)
+        server_thread.start()
+
         _wait_for_server(port, server_thread, timeout_sec=10.0)
 
         if args.headless_smoke:
@@ -124,11 +144,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         if args.headless_smoke:
             raise
-        _notify_user_error(str(exc))
+        if sys.stderr is not None:
+            traceback.print_exc(file=sys.stderr)
+        _notify_user_error(f"{exc}\n\nDetails saved to data\\desktop_app.log")
         return 1
     finally:
-        server.should_exit = True
-        server_thread.join(timeout=5.0)
+        if server is not None:
+            server.should_exit = True
+        if server_thread is not None:
+            server_thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

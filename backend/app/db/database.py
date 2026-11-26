@@ -15,6 +15,7 @@ from app.parser.lap_filter import ExtractedLap, deserialize_binned_profile, seri
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_DB_PATH = _REPO_ROOT / "data" / "tenths.db"
+CURRENT_TIMING_VERSION = 2
 
 
 def get_db_path(db_path: str | Path | None = None) -> Path:
@@ -62,7 +63,9 @@ def init_db(db_path: str | Path | None = None) -> Path:
                 best_clean_lap_number INTEGER,
                 best_clean_lap_time_sec REAL,
                 clean_lap_count INTEGER NOT NULL DEFAULT 0,
-                total_lap_count INTEGER NOT NULL DEFAULT 0
+                total_lap_count INTEGER NOT NULL DEFAULT 0,
+                timing_version INTEGER NOT NULL DEFAULT 2,
+                has_physics_profile INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS laps (
@@ -94,6 +97,9 @@ def init_db(db_path: str | Path | None = None) -> Path:
                 min_rr_mm REAL,
                 min_cfsr_mm REAL,
                 bottoming_pct REAL,
+                timing_source TEXT NOT NULL DEFAULT 'tick_span',
+                is_official_lap INTEGER NOT NULL DEFAULT 1,
+                off_track_samples INTEGER NOT NULL DEFAULT 0,
                 binned_profile_blob BLOB NOT NULL,
                 UNIQUE(session_id, lap_number)
             );
@@ -143,7 +149,25 @@ def init_db(db_path: str | Path | None = None) -> Path:
             );
             """
         )
+        _ensure_schema_migrations(conn)
     return resolved
+
+
+def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
+    """Idempotently add new columns to pre-existing SQLite databases without losing history."""
+    sess_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "timing_version" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN timing_version INTEGER NOT NULL DEFAULT 1")
+    if "has_physics_profile" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN has_physics_profile INTEGER NOT NULL DEFAULT 1")
+
+    lap_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(laps)").fetchall()}
+    if "timing_source" not in lap_cols:
+        conn.execute("ALTER TABLE laps ADD COLUMN timing_source TEXT NOT NULL DEFAULT 'tick_span'")
+    if "is_official_lap" not in lap_cols:
+        conn.execute("ALTER TABLE laps ADD COLUMN is_official_lap INTEGER NOT NULL DEFAULT 1")
+    if "off_track_samples" not in lap_cols:
+        conn.execute("ALTER TABLE laps ADD COLUMN off_track_samples INTEGER NOT NULL DEFAULT 0")
 
 
 def _pick_representative_clean_lap(laps: list[ExtractedLap]) -> ExtractedLap | None:
@@ -160,6 +184,8 @@ def upsert_session_with_laps(
     db_path: str | Path | None = None,
     force_reimport: bool = False,
     display_file_name: str | None = None,
+    car_path_override: str | None = None,
+    has_physics_profile: bool = True,
 ) -> tuple[int, bool]:
     """Store parsed session & laps in SQLite. Returns (session_id, already_existed)."""
     resolved = init_db(db_path)
@@ -195,6 +221,7 @@ def upsert_session_with_laps(
             except (ValueError, IndexError):
                 track_len_km = None
 
+        resolved_car_path = (car_path_override or "").strip() or setup.car_path
         cur = conn.execute(
             """
             INSERT INTO sessions (
@@ -202,15 +229,16 @@ def upsert_session_with_laps(
                 car_path, car_id, car_name,
                 track_name, track_display_name, track_length_km, track_temp_c, air_temp_c,
                 setup_name, setup_modified, raw_car_setup_json, canonical_setup_json,
-                best_clean_lap_number, best_clean_lap_time_sec, clean_lap_count, total_lap_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                best_clean_lap_number, best_clean_lap_time_sec, clean_lap_count, total_lap_count,
+                timing_version, has_physics_profile
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ibt.file_sha256,
                 display_file_name or ibt.file_path.name,
                 str(ibt.file_path),
                 now_iso,
-                setup.car_path,
+                resolved_car_path,
                 ibt.player_car_info.get("CarID"),
                 ibt.player_car_info.get("CarScreenName") or setup.car_name,
                 str(ibt.weekend_info.get("TrackName") or "unknown"),
@@ -226,6 +254,8 @@ def upsert_session_with_laps(
                 best_lap.summary.duration_sec if best_lap else None,
                 clean_count,
                 len(laps),
+                CURRENT_TIMING_VERSION,
+                1 if has_physics_profile else 0,
             ),
         )
         session_id = int(cur.lastrowid)
@@ -240,8 +270,9 @@ def upsert_session_with_laps(
                     min_speed_mps, max_speed_mps, live_brake_bias_pct, ride_height_source,
                     hs_avg_lf_mm, hs_avg_rf_mm, hs_avg_lr_mm, hs_avg_rr_mm, hs_avg_cfsr_mm,
                     min_lf_mm, min_rf_mm, min_lr_mm, min_rr_mm, min_cfsr_mm, bottoming_pct,
+                    timing_source, is_official_lap, off_track_samples,
                     binned_profile_blob
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -271,10 +302,140 @@ def upsert_session_with_laps(
                     s.min_rr_mm,
                     s.min_cfsr_mm,
                     s.bottoming_pct,
+                    s.timing_source,
+                    1 if s.is_official_lap else 0,
+                    s.off_track_samples,
                     sqlite3.Binary(serialize_binned_profile(item.binned_profile)),
                 ),
             )
     return session_id, False
+
+
+def update_session_laps_timing(
+    session_id: int,
+    laps: list[ExtractedLap],
+    has_physics_profile: bool | None = None,
+    db_path: str | Path | None = None,
+) -> None:
+    """Refresh lap durations, official timing flags, and profiles in-place without deleting session_id."""
+    resolved = init_db(db_path)
+    best_lap = _pick_representative_clean_lap(laps)
+    clean_count = sum(1 for item in laps if item.summary.is_clean)
+    with _connect(resolved) as conn:
+        for item in laps:
+            s = item.summary
+            conn.execute(
+                """
+                INSERT INTO laps (
+                    session_id, lap_number, row_count, duration_sec, is_clean, exclusion_reason,
+                    min_dist_pct, max_dist_pct, pit_samples, fuel_start_l, fuel_end_l, fuel_avg_l,
+                    min_speed_mps, max_speed_mps, live_brake_bias_pct, ride_height_source,
+                    hs_avg_lf_mm, hs_avg_rf_mm, hs_avg_lr_mm, hs_avg_rr_mm, hs_avg_cfsr_mm,
+                    min_lf_mm, min_rf_mm, min_lr_mm, min_rr_mm, min_cfsr_mm, bottoming_pct,
+                    timing_source, is_official_lap, off_track_samples,
+                    binned_profile_blob
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, lap_number) DO UPDATE SET
+                    row_count = excluded.row_count,
+                    duration_sec = excluded.duration_sec,
+                    is_clean = excluded.is_clean,
+                    exclusion_reason = excluded.exclusion_reason,
+                    min_dist_pct = excluded.min_dist_pct,
+                    max_dist_pct = excluded.max_dist_pct,
+                    pit_samples = excluded.pit_samples,
+                    fuel_start_l = excluded.fuel_start_l,
+                    fuel_end_l = excluded.fuel_end_l,
+                    fuel_avg_l = excluded.fuel_avg_l,
+                    min_speed_mps = excluded.min_speed_mps,
+                    max_speed_mps = excluded.max_speed_mps,
+                    live_brake_bias_pct = excluded.live_brake_bias_pct,
+                    ride_height_source = excluded.ride_height_source,
+                    hs_avg_lf_mm = excluded.hs_avg_lf_mm,
+                    hs_avg_rf_mm = excluded.hs_avg_rf_mm,
+                    hs_avg_lr_mm = excluded.hs_avg_lr_mm,
+                    hs_avg_rr_mm = excluded.hs_avg_rr_mm,
+                    hs_avg_cfsr_mm = excluded.hs_avg_cfsr_mm,
+                    min_lf_mm = excluded.min_lf_mm,
+                    min_rf_mm = excluded.min_rf_mm,
+                    min_lr_mm = excluded.min_lr_mm,
+                    min_rr_mm = excluded.min_rr_mm,
+                    min_cfsr_mm = excluded.min_cfsr_mm,
+                    bottoming_pct = excluded.bottoming_pct,
+                    timing_source = excluded.timing_source,
+                    is_official_lap = excluded.is_official_lap,
+                    off_track_samples = excluded.off_track_samples,
+                    binned_profile_blob = excluded.binned_profile_blob
+                """,
+                (
+                    session_id,
+                    s.lap_number,
+                    s.row_count,
+                    s.duration_sec,
+                    1 if s.is_clean else 0,
+                    s.exclusion_reason,
+                    s.min_dist_pct,
+                    s.max_dist_pct,
+                    s.pit_samples,
+                    s.fuel_start_l,
+                    s.fuel_end_l,
+                    s.fuel_avg_l,
+                    s.min_speed_mps,
+                    s.max_speed_mps,
+                    s.live_brake_bias_pct,
+                    s.ride_height_source,
+                    s.hs_avg_lf_mm,
+                    s.hs_avg_rf_mm,
+                    s.hs_avg_lr_mm,
+                    s.hs_avg_rr_mm,
+                    s.hs_avg_cfsr_mm,
+                    s.min_lf_mm,
+                    s.min_rf_mm,
+                    s.min_lr_mm,
+                    s.min_rr_mm,
+                    s.min_cfsr_mm,
+                    s.bottoming_pct,
+                    s.timing_source,
+                    1 if s.is_official_lap else 0,
+                    s.off_track_samples,
+                    sqlite3.Binary(serialize_binned_profile(item.binned_profile)),
+                ),
+            )
+        if has_physics_profile is None:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET best_clean_lap_number = ?, best_clean_lap_time_sec = ?,
+                    clean_lap_count = ?, total_lap_count = ?, timing_version = ?
+                WHERE id = ?
+                """,
+                (
+                    best_lap.summary.lap_number if best_lap else None,
+                    best_lap.summary.duration_sec if best_lap else None,
+                    clean_count,
+                    len(laps),
+                    CURRENT_TIMING_VERSION,
+                    session_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET best_clean_lap_number = ?, best_clean_lap_time_sec = ?,
+                    clean_lap_count = ?, total_lap_count = ?, timing_version = ?,
+                    has_physics_profile = ?
+                WHERE id = ?
+                """,
+                (
+                    best_lap.summary.lap_number if best_lap else None,
+                    best_lap.summary.duration_sec if best_lap else None,
+                    clean_count,
+                    len(laps),
+                    CURRENT_TIMING_VERSION,
+                    1 if has_physics_profile else 0,
+                    session_id,
+                ),
+            )
 
 
 def _row_to_session_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -282,6 +443,8 @@ def _row_to_session_dict(row: sqlite3.Row) -> dict[str, Any]:
     data["canonical_setup"] = json.loads(data.pop("canonical_setup_json"))
     data["raw_car_setup"] = json.loads(data.pop("raw_car_setup_json"))
     data["setup_modified"] = bool(data["setup_modified"]) if data["setup_modified"] is not None else None
+    data["has_physics_profile"] = bool(data.get("has_physics_profile", 1))
+    data["timing_version"] = int(data.get("timing_version", 1))
     return data
 
 
@@ -319,7 +482,8 @@ def get_session_laps(session_id: int, db_path: str | Path | None = None) -> list
                    min_dist_pct, max_dist_pct, pit_samples, fuel_start_l, fuel_end_l, fuel_avg_l,
                    min_speed_mps, max_speed_mps, live_brake_bias_pct, ride_height_source,
                    hs_avg_lf_mm, hs_avg_rf_mm, hs_avg_lr_mm, hs_avg_rr_mm, hs_avg_cfsr_mm,
-                   min_lf_mm, min_rf_mm, min_lr_mm, min_rr_mm, min_cfsr_mm, bottoming_pct
+                   min_lf_mm, min_rf_mm, min_lr_mm, min_rr_mm, min_cfsr_mm, bottoming_pct,
+                   timing_source, is_official_lap, off_track_samples
             FROM laps
             WHERE session_id = ?
             ORDER BY lap_number ASC
@@ -330,6 +494,8 @@ def get_session_laps(session_id: int, db_path: str | Path | None = None) -> list
     for row in rows:
         item = dict(row)
         item["is_clean"] = bool(item["is_clean"])
+        item["is_official_lap"] = bool(item.get("is_official_lap", 1))
+        item["off_track_samples"] = int(item.get("off_track_samples", 0))
         result.append(item)
     return result
 
@@ -350,6 +516,8 @@ def get_lap_with_profile(
         return None
     item = dict(row)
     item["is_clean"] = bool(item["is_clean"])
+    item["is_official_lap"] = bool(item.get("is_official_lap", 1))
+    item["off_track_samples"] = int(item.get("off_track_samples", 0))
     blob = item.pop("binned_profile_blob")
     item["binned_profile"] = deserialize_binned_profile(bytes(blob))
     return item
@@ -370,6 +538,8 @@ def get_session_laps_with_profiles(
     for row in rows:
         item = dict(row)
         item["is_clean"] = bool(item["is_clean"])
+        item["is_official_lap"] = bool(item.get("is_official_lap", 1))
+        item["off_track_samples"] = int(item.get("off_track_samples", 0))
         blob = item.pop("binned_profile_blob")
         item["binned_profile"] = deserialize_binned_profile(bytes(blob))
         out.append(item)
