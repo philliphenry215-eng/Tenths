@@ -12,6 +12,8 @@ const L_TO_GAL = 0.26417205;
 const NM_TO_FT_LBS = 0.73756215;
 const KPA_TO_PSI = 0.14503774;
 const KM_TO_MI = 0.62137119;
+const N_TO_LBS = 0.22480894;
+const PA_TO_INHG = 0.0002952998;
 
 export function readStoredUnits(): UnitSystem {
   try {
@@ -58,71 +60,161 @@ export function convertIbtChannelForDisplay(
 ): { unit: string; values: number[] } {
   const low = channelName.toLowerCase();
   const u = (rawUnit || "").trim();
+  const isMathChannel = channelName.startsWith("Math_") || channelName.startsWith("Custom_");
 
-  if (u === "m/s" || low === "speed") {
-    const factor = units === "standard" ? MPS_TO_MPH : 3.6;
+  // Explicit math & display units first so e.g. Math_AeroRake ("mm") isn't multiplied by 1000
+  if (u === "flag") {
     return {
-      unit: units === "standard" ? "mph" : "km/h",
-      values: values.map((v) => Number((v * factor).toFixed(1))),
+      unit: "flag",
+      values: values.map((v) => Math.round(v)),
     };
   }
-  if (u === "m" || low.includes("rideheight") || low.includes("shockdefl")) {
-    const factor = units === "standard" ? 1000 / MM_PER_INCH : 1000;
-    const dec = units === "standard" ? 3 : 2;
+  if (u === "mm") {
+    const factor = units === "standard" ? 1 / MM_PER_INCH : 1;
+    const dec = units === "standard" ? 4 : 3;
     return {
       unit: units === "standard" ? "in" : "mm",
       values: values.map((v) => Number((v * factor).toFixed(dec))),
     };
   }
-  if (u === "m/s^2" || low.includes("accel")) {
+  if (u === "mm/s") {
+    const factor = units === "standard" ? 1 / MM_PER_INCH : 1;
+    const dec = units === "standard" ? 3 : 2;
+    return {
+      unit: units === "standard" ? "in/s" : "mm/s",
+      values: values.map((v) => Number((v * factor).toFixed(dec))),
+    };
+  }
+  if (u === "G") {
     return {
       unit: "G",
-      values: values.map((v) => Number((v / 9.80665).toFixed(2))),
+      values: values.map((v) => Number(v.toFixed(3))),
     };
   }
-  if (u === "rad" || low === "steeringwheelangle" || low === "yaw" || low === "pitch" || low === "roll") {
+  if (u === "deg" || u === "deg/s") {
+    return {
+      unit: u,
+      values: values.map((v) => Number(v.toFixed(2))),
+    };
+  }
+  if (u === "km/h") {
+    const factor = units === "standard" ? KPH_TO_MPH : 1;
+    return {
+      unit: units === "standard" ? "mph" : "km/h",
+      values: values.map((v) => Number((v * factor).toFixed(2))),
+    };
+  }
+
+  if (u === "m/s" || (!isMathChannel && low === "speed")) {
+    const factor = units === "standard" ? MPS_TO_MPH : 3.6;
+    return {
+      unit: units === "standard" ? "mph" : "km/h",
+      values: values.map((v) => Number((v * factor).toFixed(2))),
+    };
+  }
+  if (u === "m" || (!isMathChannel && (low.includes("rideheight") || low.includes("shockdefl")))) {
+    const factor = units === "standard" ? 1000 / MM_PER_INCH : 1000;
+    const dec = units === "standard" ? 4 : 3;
+    return {
+      unit: units === "standard" ? "in" : "mm",
+      values: values.map((v) => Number((v * factor).toFixed(dec))),
+    };
+  }
+  if (u === "m/s^2" || (!isMathChannel && low.includes("accel"))) {
+    return {
+      unit: "G",
+      values: values.map((v) => Number((v / 9.80665).toFixed(3))),
+    };
+  }
+  if (u === "rad" || (!isMathChannel && (low === "steeringwheelangle" || low === "yaw" || low === "pitch" || low === "roll"))) {
     return {
       unit: "deg",
-      values: values.map((v) => Number(((v * 180) / Math.PI).toFixed(1))),
+      values: values.map((v) => Number(((v * 180) / Math.PI).toFixed(2))),
     };
   }
-  if (u === "rad/s" || low.includes("rate")) {
+  if (u === "rad/s" || (!isMathChannel && low.includes("rate"))) {
     return {
       unit: "deg/s",
-      values: values.map((v) => Number(((v * 180) / Math.PI).toFixed(1))),
+      values: values.map((v) => Number(((v * 180) / Math.PI).toFixed(2))),
     };
   }
   if (low === "throttle" || low === "brake" || low === "clutch") {
     return {
       unit: "%",
-      values: values.map((v) => Number((v * 100).toFixed(1))),
+      values: values.map((v) => Number((v * 100).toFixed(2))),
+    };
+  }
+  if (u === "%") {
+    const maxAbs = values.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    const scale = isMathChannel || maxAbs > 1.5 ? 1 : 100;
+    return {
+      unit: "%",
+      values: values.map((v) => Number((v * scale).toFixed(2))),
     };
   }
   if (u === "C" || u === "°C") {
     return {
       unit: units === "standard" ? "°F" : "°C",
-      values: values.map((v) => Number((units === "standard" ? (v * 9) / 5 + 32 : v).toFixed(1))),
+      values: values.map((v) => Number((units === "standard" ? (v * 9) / 5 + 32 : v).toFixed(2))),
     };
   }
-  if (u === "l" || u === "L" || low === "fuellevel") {
+  if (u === "l" || u === "L" || (!isMathChannel && low === "fuellevel")) {
     return {
       unit: units === "standard" ? "gal" : "L",
-      values: values.map((v) => Number((units === "standard" ? v * L_TO_GAL : v).toFixed(2))),
+      values: values.map((v) => Number((units === "standard" ? v * L_TO_GAL : v).toFixed(3))),
     };
   }
-  if (u === "kPa" || low.includes("pressure")) {
+  if (u === "kPa" || (!isMathChannel && low.includes("pressure"))) {
     return {
       unit: units === "standard" ? "psi" : "kPa",
-      values: values.map((v) => Number((units === "standard" ? v * KPA_TO_PSI : v).toFixed(1))),
+      values: values.map((v) => Number((units === "standard" ? v * KPA_TO_PSI : v).toFixed(2))),
     };
   }
   if (u === "N*m" || u === "Nm") {
     return {
       unit: units === "standard" ? "ft-lbs" : "Nm",
-      values: values.map((v) => Number((units === "standard" ? v * NM_TO_FT_LBS : v).toFixed(1))),
+      values: values.map((v) => Number((units === "standard" ? v * NM_TO_FT_LBS : v).toFixed(2))),
     };
   }
-  return { unit: u, values: values.map((v) => Number(v.toFixed(3))) };
+  return { unit: u, values: values.map((v) => Number(v.toFixed(4))) };
+}
+
+export function convertMathScalarForDisplay(
+  val: number,
+  rawUnit: string,
+  units: UnitSystem
+): { value: number; unit: string } {
+  const u = (rawUnit || "").trim();
+  if (u === "mm") {
+    return units === "standard"
+      ? { value: Number((val / MM_PER_INCH).toFixed(3)), unit: "in" }
+      : { value: Number(val.toFixed(2)), unit: "mm" };
+  }
+  if (u === "mm/s") {
+    return units === "standard"
+      ? { value: Number((val / MM_PER_INCH).toFixed(2)), unit: "in/s" }
+      : { value: Number(val.toFixed(1)), unit: "mm/s" };
+  }
+  if (u === "km/h") {
+    return units === "standard"
+      ? { value: Number((val * KPH_TO_MPH).toFixed(1)), unit: "mph" }
+      : { value: Number(val.toFixed(1)), unit: "km/h" };
+  }
+  if (u === "G" || u === "deg" || u === "deg/s" || u === "%") {
+    return { value: Number(val.toFixed(2)), unit: u };
+  }
+  if (u === "flag") {
+    return { value: Number(val.toFixed(2)), unit: "" };
+  }
+  return { value: Number(val.toFixed(3)), unit: u };
+}
+
+export function formatChannelValue(val: number, unit: string): string {
+  if (!Number.isFinite(val)) return "—";
+  if (unit === "flag") return val >= 0.5 ? "1 (Active)" : "0";
+  const dec = unit === "in" ? 3 : unit === "mm" || unit === "G" || unit === "deg" ? 2 : 1;
+  const formatted = val.toFixed(dec);
+  return unit ? `${formatted} ${unit}` : formatted;
 }
 
 export function displayUnitLabel(metricUnit: string, units: UnitSystem): string {
@@ -195,6 +287,13 @@ export function formatSpeedKph(
   return withUnit ? `${numStr} ${unitStr}` : numStr;
 }
 
+export function formatShockVelInS(valInS: number, units: UnitSystem): string {
+  if (units === "standard") {
+    return `${valInS.toFixed(2)} in/s`;
+  }
+  return `${(valInS * MM_PER_INCH).toFixed(1)} mm/s`;
+}
+
 export function formatTempC(
   c: number,
   units: UnitSystem,
@@ -235,6 +334,27 @@ export function formatFuelL(
   return withUnit ? `${numStr} ${unitStr}` : numStr;
 }
 
+export function formatForceN(
+  newtons: number,
+  units: UnitSystem,
+  options?: { signed?: boolean; decimals?: number; withUnit?: boolean }
+): string {
+  const signed = options?.signed ?? false;
+  const decimals = options?.decimals ?? 0;
+  const withUnit = options?.withUnit ?? true;
+  const val = units === "standard" ? newtons * N_TO_LBS : newtons;
+  const numStr = fmtNum(val, decimals, signed);
+  const unitStr = units === "standard" ? "lbs" : "N";
+  return withUnit ? `${numStr} ${unitStr}` : numStr;
+}
+
+export function formatBaroPa(pa: number, units: UnitSystem): string {
+  if (units === "standard") {
+    return `${(pa * PA_TO_INHG).toFixed(2)} inHg`;
+  }
+  return `${(pa / 100).toFixed(1)} hPa`;
+}
+
 export function formatSetupParam(
   value: number,
   metricUnit: string,
@@ -273,10 +393,19 @@ export function formatSetupParam(
 const KEY_UNIT_META: Record<string, { unit: string; step: number }> = {
   front_rh_mm: { unit: "mm", step: 0.1 },
   rear_rh_mm: { unit: "mm", step: 0.1 },
+  lf_collar_mm: { unit: "mm", step: 1.0 },
+  rf_collar_mm: { unit: "mm", step: 1.0 },
+  lr_collar_mm: { unit: "mm", step: 1.0 },
+  rr_collar_mm: { unit: "mm", step: 1.0 },
+  cross_weight_pct: { unit: "%", step: 0.1 },
   front_bump_gap_mm: { unit: "mm", step: 1.0 },
   rear_bump_gap_mm: { unit: "mm", step: 1.0 },
   front_spring_n_mm: { unit: "N/mm", step: 5.0 },
   rear_spring_n_mm: { unit: "N/mm", step: 5.0 },
+  lf_spring_n_mm: { unit: "N/mm", step: 8.75 },
+  rf_spring_n_mm: { unit: "N/mm", step: 8.75 },
+  lr_spring_n_mm: { unit: "N/mm", step: 8.75 },
+  rr_spring_n_mm: { unit: "N/mm", step: 8.75 },
   rear_wing_deg: { unit: "deg", step: 1.0 },
   front_arb_blades: { unit: "clicks", step: 1.0 },
   rear_arb_blades: { unit: "clicks", step: 1.0 },
@@ -285,6 +414,30 @@ const KEY_UNIT_META: Record<string, { unit: string; step: number }> = {
   front_toe_mm: { unit: "mm", step: 0.1 },
   lr_toe_mm: { unit: "mm", step: 0.1 },
   rr_toe_mm: { unit: "mm", step: 0.1 },
+  lf_ls_comp: { unit: "clicks", step: 1.0 },
+  lf_hs_comp: { unit: "clicks", step: 1.0 },
+  lf_hs_comp_slope: { unit: "clicks", step: 1.0 },
+  lf_ls_reb: { unit: "clicks", step: 1.0 },
+  lf_hs_reb: { unit: "clicks", step: 1.0 },
+  lf_hs_reb_slope: { unit: "clicks", step: 1.0 },
+  rf_ls_comp: { unit: "clicks", step: 1.0 },
+  rf_hs_comp: { unit: "clicks", step: 1.0 },
+  rf_hs_comp_slope: { unit: "clicks", step: 1.0 },
+  rf_ls_reb: { unit: "clicks", step: 1.0 },
+  rf_hs_reb: { unit: "clicks", step: 1.0 },
+  rf_hs_reb_slope: { unit: "clicks", step: 1.0 },
+  lr_ls_comp: { unit: "clicks", step: 1.0 },
+  lr_hs_comp: { unit: "clicks", step: 1.0 },
+  lr_hs_comp_slope: { unit: "clicks", step: 1.0 },
+  lr_ls_reb: { unit: "clicks", step: 1.0 },
+  lr_hs_reb: { unit: "clicks", step: 1.0 },
+  lr_hs_reb_slope: { unit: "clicks", step: 1.0 },
+  rr_ls_comp: { unit: "clicks", step: 1.0 },
+  rr_hs_comp: { unit: "clicks", step: 1.0 },
+  rr_hs_comp_slope: { unit: "clicks", step: 1.0 },
+  rr_ls_reb: { unit: "clicks", step: 1.0 },
+  rr_hs_reb: { unit: "clicks", step: 1.0 },
+  rr_hs_reb_slope: { unit: "clicks", step: 1.0 },
 };
 
 export function formatSetupParamByKey(
@@ -445,6 +598,11 @@ export function localizeUnitsText(text: string, units: UnitSystem): string {
   // 10. Track distance (km)
   out = out.replace(/(\d+(?:\.\d+)?)\s*km\b(?!\/)/g, (_, a) => {
     return `${fmtNum(Number(a) * KM_TO_MI, 2)} mi`;
+  });
+
+  // 11. Aerodynamic Force (N -> lbs; avoid N/mm and Nm which were handled above)
+  out = out.replace(/(^|[\s(])([+-]?\d+(?:\.\d+)?)\s*N(?=$|[\s.,;):])/g, (_, lead, a) => {
+    return `${lead}${fmtNum(Number(a) * N_TO_LBS, 0, a.startsWith("+"))} lbs`;
   });
 
   return out;

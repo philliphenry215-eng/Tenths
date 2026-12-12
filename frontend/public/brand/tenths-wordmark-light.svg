@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 156" fill="none" role="img" aria-label="TENTHS .1 Logo">
+  <defs>
+    <linearGradient id="tenths-wm-grad-light" x1="-18" y1="0" x2="674" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2260C4" />
+      <stop offset="30%" stop-color="#2D73DC" />
+      <stop offset="56%" stop-color="#7492B5" />
+      <stop offset="80%" stop-color="#CFA008" />
+      <stop offset="100%" stop-color="#E2A600" />
+    </linearGradient>
+  </defs>
+  <g transform="translate(64, 14) skewX(-18)">
+    <g transform="translate(0, 0)">
+      <path d="M 0,0 L 54.5,0 L 32.5,46.5 L 32.5,22 L 0,22 Z" fill="#121722" />
+      <path d="M 59.5,22 L 59.5,100 L 32.5,100 L 32.5,63.5 Z" fill="#121722" />
+      <path d="M 61.5,0 L 92,0 L 92,22 L 59.5,22 L 32.5,63.5 Z" fill="#E2A600" />
+    </g>
+    <path transform="translate(103, 0)" d="M 0,0 L 84,0 L 84,21 L 25,21 L 25,39.5 L 72,39.5 L 72,59.5 L 25,59.5 L 25,79 L 84,79 L 84,100 L 0,100 Z" fill="#121722" />
+    <path transform="translate(203, 0)" d="M 0,0 L 26,0 L 69,63.5 L 69,0 L 94,0 L 94,100 L 68,100 L 25,36.5 L 25,100 L 0,100 Z" fill="#121722" />
+    <path transform="translate(307, 0)" d="M 0,0 L 90,0 L 90,22 L 58.5,22 L 58.5,100 L 31.5,100 L 31.5,22 L 0,22 Z" fill="#121722" />
+    <path transform="translate(407, 0)" d="M 0,0 L 25.5,0 L 25.5,39 L 68.5,39 L 68.5,0 L 94,0 L 94,100 L 68.5,100 L 68.5,60 L 25.5,60 L 25.5,100 L 0,100 Z" fill="#121722" />
+    <path transform="translate(517, 0)" d="M 86,20.5 L 30.5,20.5 C 24.5,20.5 22.5,23 22.5,28.5 C 22.5,34.5 25,37 32,38 L 65.5,42 C 83,44 91,52.5 91,69.5 C 91,89 79.5,100 57.5,100 L 3,100 L 3,79.5 L 57.5,79.5 C 64,79.5 66.5,77 66.5,71 C 66.5,65 64,62.5 56.5,61.5 L 23.5,57.5 C 6.5,55.5 0,46.5 0,29.5 C 0,10.5 11.5,0 32.5,0 L 86,0 Z" fill="#121722" />
+    <path transform="translate(615, 0)" d="M 0,80 L 17.5,80 L 17.5,100 L 0,100 Z M 24,30 L 58,30 L 58,100 L 37.5,100 L 37.5,47 L 24,47 Z" fill="#E2A600" />
+    <path d="M -6,114.5 L 674,114.5 L 674,115.6 L -18,126.8 Z" fill="url(#tenths-wm-grad-light)" />
+  </g>
+</svg>

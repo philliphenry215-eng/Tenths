@@ -18,28 +18,30 @@ interface TelemetryChartsProps {
   hasChanges: boolean;
   theme?: ThemeId;
   units: UnitSystem;
+  fontScale?: number;
+  highContrast?: boolean;
 }
 
-function getChartTheme(theme: ThemeId = "S4SGoldBlue") {
+function getChartTheme(theme: ThemeId = "S4SGoldBlue", highContrast = false) {
   if (theme === "S4SGoldBlueLight") {
     return {
       accentPrimary: "#D48E0C",
       accentPrimarySoft: "rgba(212, 142, 12, 0.16)",
       accentSecondary: "#195FD7",
       tooltipBg: "#FFFFFF",
-      border: "#D4DCE8",
-      axisLine: "#B8C4D8",
-      splitLine: "#E4E9F2",
-      textPrimary: "#101622",
-      textMuted: "#5F6C80",
+      border: highContrast ? "#5E708C" : "#D4DCE8",
+      axisLine: highContrast ? "#5E708C" : "#B8C4D8",
+      splitLine: highContrast ? "#C5D0E0" : "#E4E9F2",
+      textPrimary: highContrast ? "#070B12" : "#101622",
+      textMuted: highContrast ? "#2B364A" : "#5F6C80",
       statusGreen: "#12963C",
       statusAmber: "#D77D0F",
       statusRed: "#D72D2D",
       statusPurple: "#8232CD",
       cornerBand: "rgba(95, 108, 128, 0.08)",
       cornerBandSelected: "rgba(212, 142, 12, 0.16)",
-      cornerLabelSelected: "#9A6406",
-      speedLine: "#5F6C80",
+      cornerLabelSelected: highContrast ? "#744A00" : "#9A6406",
+      speedLine: highContrast ? "#2B364A" : "#5F6C80",
       speedArea: "rgba(95, 108, 128, 0.10)",
     };
   }
@@ -49,11 +51,11 @@ function getChartTheme(theme: ThemeId = "S4SGoldBlue") {
       accentPrimarySoft: "rgba(255, 255, 255, 0.14)",
       accentSecondary: "#6E788A",
       tooltipBg: "#191C24",
-      border: "#20232D",
-      axisLine: "#2E3342",
-      splitLine: "#20232D",
-      textPrimary: "#F5F7FA",
-      textMuted: "#828A96",
+      border: highContrast ? "#6F7890" : "#20232D",
+      axisLine: highContrast ? "#6F7890" : "#2E3342",
+      splitLine: highContrast ? "#343B4D" : "#20232D",
+      textPrimary: "#FFFFFF",
+      textMuted: highContrast ? "#D2D8E2" : "#828A96",
       statusGreen: "#4BE16E",
       statusAmber: "#FFA532",
       statusRed: "#FF4B4B",
@@ -61,7 +63,7 @@ function getChartTheme(theme: ThemeId = "S4SGoldBlue") {
       cornerBand: "rgba(130, 138, 150, 0.07)",
       cornerBandSelected: "rgba(255, 255, 255, 0.14)",
       cornerLabelSelected: "#FFFFFF",
-      speedLine: "#828A96",
+      speedLine: highContrast ? "#D2D8E2" : "#828A96",
       speedArea: "rgba(130, 138, 150, 0.12)",
     };
   }
@@ -70,11 +72,11 @@ function getChartTheme(theme: ThemeId = "S4SGoldBlue") {
     accentPrimarySoft: "rgba(255, 212, 64, 0.14)",
     accentSecondary: "#2D73DC",
     tooltipBg: "#1A1E28",
-    border: "#202632",
-    axisLine: "#2C3444",
-    splitLine: "#202632",
-    textPrimary: "#ECF0F6",
-    textMuted: "#8B93A3",
+    border: highContrast ? "#6B7B9C" : "#202632",
+    axisLine: highContrast ? "#6B7B9C" : "#2C3444",
+    splitLine: highContrast ? "#323B50" : "#202632",
+    textPrimary: highContrast ? "#FFFFFF" : "#ECF0F6",
+    textMuted: highContrast ? "#CED6E4" : "#8B93A3",
     statusGreen: "#4BE16E",
     statusAmber: "#FFA532",
     statusRed: "#FF4B4B",
@@ -82,7 +84,7 @@ function getChartTheme(theme: ThemeId = "S4SGoldBlue") {
     cornerBand: "rgba(139, 147, 163, 0.06)",
     cornerBandSelected: "rgba(255, 212, 64, 0.16)",
     cornerLabelSelected: "#FFD440",
-    speedLine: "#8B93A3",
+    speedLine: highContrast ? "#CED6E4" : "#8B93A3",
     speedArea: "rgba(139, 147, 163, 0.12)",
   };
 }
@@ -137,10 +139,14 @@ export function TelemetryCharts({
   hasChanges,
   theme = "S4SGoldBlue",
   units,
+  fontScale = 1,
+  highContrast = false,
 }: TelemetryChartsProps) {
   const lengthUnit = units === "standard" ? "in" : "mm";
   const speedUnit = units === "standard" ? "mph" : "km/h";
-  const c = getChartTheme(theme);
+  const c = getChartTheme(theme, highContrast);
+  const fs = (base: number) => Math.round(base * fontScale * 10) / 10;
+  const padScale = Math.max(1, fontScale);
   const [chartMode, setChartMode] = useState<ChartMode>(hasChanges ? "delta" : "overlay");
   const [userPickedMode, setUserPickedMode] = useState(false);
   const [rhMode, setRhMode] = useState<RhMode>("rear");
@@ -174,7 +180,7 @@ export function TelemetryCharts({
           show: true,
           position: "insideTop",
           color: isSel ? c.cornerLabelSelected : c.textMuted,
-          fontSize: 10,
+          fontSize: fs(10),
         },
       },
       {
@@ -192,16 +198,20 @@ export function TelemetryCharts({
           name: "Δ LR Ride Height",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: diffSeries(traces.lr_rh_sim_mm, traces.lr_rh_base_mm, units),
-          lineStyle: { color: c.accentPrimary, width: 2.2 },
+          lineStyle: { color: c.accentPrimary, width: 2.2, cap: "round", join: "round" },
           areaStyle: { color: c.accentPrimarySoft },
         },
         {
           name: "Δ RR Ride Height",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: diffSeries(traces.rr_rh_sim_mm, traces.rr_rh_base_mm, units),
-          lineStyle: { color: c.statusAmber, width: 2.2 },
+          lineStyle: { color: c.statusAmber, width: 2.2, cap: "round", join: "round" },
           markLine: {
             silent: true,
             symbol: "none",
@@ -218,16 +228,20 @@ export function TelemetryCharts({
           name: "Δ Front Splitter",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: diffSeries(traces.cfsr_rh_sim_mm, traces.cfsr_rh_base_mm, units),
-          lineStyle: { color: c.accentSecondary, width: 2.2 },
+          lineStyle: { color: c.accentSecondary, width: 2.2, cap: "round", join: "round" },
           areaStyle: { color: "rgba(45, 115, 220, 0.14)" },
         },
         {
           name: "Δ LF Ride Height",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: diffSeries(traces.lf_rh_sim_mm, traces.lf_rh_base_mm, units),
-          lineStyle: { color: c.statusGreen, width: 1.6 },
+          lineStyle: { color: c.statusGreen, width: 1.6, cap: "round", join: "round" },
         }
       );
     }
@@ -238,29 +252,37 @@ export function TelemetryCharts({
           name: "LR Base",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.lr_rh_base_mm, units),
-          lineStyle: { color: c.accentSecondary, width: 1.5, type: "dashed" },
+          lineStyle: { color: c.accentSecondary, width: 1.5, type: "dashed", cap: "round", join: "round" },
         },
         {
           name: "LR Sim",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.lr_rh_sim_mm, units),
-          lineStyle: { color: c.accentPrimary, width: 2.2 },
+          lineStyle: { color: c.accentPrimary, width: 2.2, cap: "round", join: "round" },
         },
         {
           name: "RR Base",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.rr_rh_base_mm, units),
-          lineStyle: { color: c.statusPurple, width: 1.5, type: "dashed" },
+          lineStyle: { color: c.statusPurple, width: 1.5, type: "dashed", cap: "round", join: "round" },
         },
         {
           name: "RR Sim",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.rr_rh_sim_mm, units),
-          lineStyle: { color: c.statusAmber, width: 2.2 },
+          lineStyle: { color: c.statusAmber, width: 2.2, cap: "round", join: "round" },
           markLine: {
             silent: true,
             symbol: "none",
@@ -277,15 +299,19 @@ export function TelemetryCharts({
           name: "Splitter Base",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.cfsr_rh_base_mm, units),
-          lineStyle: { color: c.accentSecondary, width: 1.6, type: "dashed" },
+          lineStyle: { color: c.accentSecondary, width: 1.6, type: "dashed", cap: "round", join: "round" },
         },
         {
           name: "Splitter Sim",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.cfsr_rh_sim_mm, units),
-          lineStyle: { color: c.accentPrimary, width: 2.4 },
+          lineStyle: { color: c.accentPrimary, width: 2.4, cap: "round", join: "round" },
           markLine: {
             silent: true,
             symbol: "none",
@@ -302,21 +328,30 @@ export function TelemetryCharts({
           name: "LF Sim",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.lf_rh_sim_mm, units),
-          lineStyle: { color: c.statusGreen, width: 1.5 },
+          lineStyle: { color: c.statusGreen, width: 1.5, cap: "round", join: "round" },
         },
         {
           name: "RF Sim",
           type: "line",
           showSymbol: false,
+          smooth: 0.32,
+          smoothMonotone: "x",
           data: convertSeries(traces.rf_rh_sim_mm, units),
-          lineStyle: { color: c.statusPurple, width: 1.5 },
+          lineStyle: { color: c.statusPurple, width: 1.5, cap: "round", join: "round" },
         }
       );
     }
   }
 
-  const baseGrid = { left: 56, right: 24, top: 34, bottom: 26 };
+  const baseGrid = {
+    left: Math.round(56 * padScale),
+    right: Math.round(24 * padScale),
+    top: Math.round(34 * padScale),
+    bottom: Math.round(26 * padScale),
+  };
 
   const rhOption: echarts.EChartsOption = {
     backgroundColor: "transparent",
@@ -325,11 +360,11 @@ export function TelemetryCharts({
       trigger: "axis",
       backgroundColor: c.tooltipBg,
       borderColor: c.border,
-      textStyle: { color: c.textPrimary, fontSize: 12 },
+      textStyle: { color: c.textPrimary, fontSize: fs(12) },
     },
     legend: {
       top: 4,
-      textStyle: { color: c.textMuted, fontSize: 11 },
+      textStyle: { color: c.textMuted, fontSize: fs(11) },
     },
     grid: baseGrid,
     dataZoom: [{ type: "inside", start: zoomStart, end: zoomEnd }],
@@ -337,14 +372,14 @@ export function TelemetryCharts({
       type: "category",
       data: distLabels,
       axisLine: { lineStyle: { color: c.axisLine } },
-      axisLabel: { color: c.textMuted, fontSize: 10 },
+      axisLabel: { color: c.textMuted, fontSize: fs(10) },
     },
     yAxis: {
       type: "value",
       name: chartMode === "delta" ? `Δ ${lengthUnit} (+Higher)` : lengthUnit,
-      nameTextStyle: { color: c.textMuted, fontSize: 11 },
+      nameTextStyle: { color: c.textMuted, fontSize: fs(11) },
       splitLine: { lineStyle: { color: c.splitLine } },
-      axisLabel: { color: c.textMuted, fontSize: 10 },
+      axisLabel: { color: c.textMuted, fontSize: fs(10) },
     },
     series: rhSeries,
   };
@@ -357,8 +392,10 @@ export function TelemetryCharts({
             name: "Balance Shift Δ (+Understeer / −Oversteer)",
             type: "line",
             showSymbol: false,
+            smooth: 0.32,
+            smoothMonotone: "x",
             data: traces.d_us_deg,
-            lineStyle: { color: c.accentPrimary, width: 2.3 },
+            lineStyle: { color: c.accentPrimary, width: 2.3, cap: "round", join: "round" },
             areaStyle: { color: c.accentPrimarySoft },
             markLine: {
               silent: true,
@@ -374,15 +411,19 @@ export function TelemetryCharts({
             name: "Balance Base",
             type: "line",
             showSymbol: false,
+            smooth: 0.32,
+            smoothMonotone: "x",
             data: traces.us_base_deg,
-            lineStyle: { color: c.accentSecondary, width: 1.6, type: "dashed" },
+            lineStyle: { color: c.accentSecondary, width: 1.6, type: "dashed", cap: "round", join: "round" },
           },
           {
             name: "Balance Sim",
             type: "line",
             showSymbol: false,
+            smooth: 0.32,
+            smoothMonotone: "x",
             data: traces.us_sim_deg,
-            lineStyle: { color: c.accentPrimary, width: 2.2 },
+            lineStyle: { color: c.accentPrimary, width: 2.2, cap: "round", join: "round" },
             markLine: {
               silent: true,
               symbol: "none",
@@ -400,11 +441,11 @@ export function TelemetryCharts({
       trigger: "axis",
       backgroundColor: c.tooltipBg,
       borderColor: c.border,
-      textStyle: { color: c.textPrimary, fontSize: 12 },
+      textStyle: { color: c.textPrimary, fontSize: fs(12) },
     },
     legend: {
       top: 4,
-      textStyle: { color: c.textMuted, fontSize: 11 },
+      textStyle: { color: c.textMuted, fontSize: fs(11) },
     },
     grid: baseGrid,
     dataZoom: [{ type: "inside", start: zoomStart, end: zoomEnd }],
@@ -412,14 +453,14 @@ export function TelemetryCharts({
       type: "category",
       data: distLabels,
       axisLine: { lineStyle: { color: c.axisLine } },
-      axisLabel: { color: c.textMuted, fontSize: 10 },
+      axisLabel: { color: c.textMuted, fontSize: fs(10) },
     },
     yAxis: {
       type: "value",
       name: chartMode === "delta" ? "Δ° (+US / −OS)" : "+US / −OS (°)",
-      nameTextStyle: { color: c.textMuted, fontSize: 11 },
+      nameTextStyle: { color: c.textMuted, fontSize: fs(11) },
       splitLine: { lineStyle: { color: c.splitLine } },
-      axisLabel: { color: c.textMuted, fontSize: 10 },
+      axisLabel: { color: c.textMuted, fontSize: fs(10) },
     },
     series: balSeries,
   };
@@ -431,8 +472,10 @@ export function TelemetryCharts({
       name: `Speed (${speedUnit})`,
       type: "line",
       showSymbol: false,
+      smooth: 0.32,
+      smoothMonotone: "x",
       data: speedData,
-      lineStyle: { color: c.speedLine, width: 1.5 },
+      lineStyle: { color: c.speedLine, width: 1.5, cap: "round", join: "round" },
       areaStyle: { color: c.speedArea },
       markArea: {
         silent: true,
@@ -446,8 +489,10 @@ export function TelemetryCharts({
       type: "line",
       yAxisIndex: 1,
       showSymbol: false,
+      smooth: 0.32,
+      smoothMonotone: "x",
       data: diffSeries(traces.rake_sim_mm, traces.rake_base_mm, units),
-      lineStyle: { color: c.statusGreen, width: 2.1 },
+      lineStyle: { color: c.statusGreen, width: 2.1, cap: "round", join: "round" },
     });
   } else {
     speedRakeSeries.push(
@@ -456,16 +501,20 @@ export function TelemetryCharts({
         type: "line",
         yAxisIndex: 1,
         showSymbol: false,
+        smooth: 0.32,
+        smoothMonotone: "x",
         data: convertSeries(traces.rake_base_mm, units),
-        lineStyle: { color: c.accentSecondary, width: 1.5, type: "dashed" },
+        lineStyle: { color: c.accentSecondary, width: 1.5, type: "dashed", cap: "round", join: "round" },
       },
       {
         name: "Rake Sim",
         type: "line",
         yAxisIndex: 1,
         showSymbol: false,
+        smooth: 0.32,
+        smoothMonotone: "x",
         data: convertSeries(traces.rake_sim_mm, units),
-        lineStyle: { color: c.statusGreen, width: 2 },
+        lineStyle: { color: c.statusGreen, width: 2, cap: "round", join: "round" },
       }
     );
   }
@@ -477,13 +526,18 @@ export function TelemetryCharts({
       trigger: "axis",
       backgroundColor: c.tooltipBg,
       borderColor: c.border,
-      textStyle: { color: c.textPrimary, fontSize: 12 },
+      textStyle: { color: c.textPrimary, fontSize: fs(12) },
     },
     legend: {
       top: 4,
-      textStyle: { color: c.textMuted, fontSize: 11 },
+      textStyle: { color: c.textMuted, fontSize: fs(11) },
     },
-    grid: { left: 56, right: 56, top: 34, bottom: 44 },
+    grid: {
+      left: Math.round(56 * padScale),
+      right: Math.round(56 * padScale),
+      top: Math.round(34 * padScale),
+      bottom: Math.round(44 * padScale),
+    },
     dataZoom: [
       { type: "inside", start: zoomStart, end: zoomEnd },
       {
@@ -494,29 +548,29 @@ export function TelemetryCharts({
         end: zoomEnd,
         borderColor: c.border,
         fillerColor: c.accentPrimarySoft,
-        textStyle: { color: c.textMuted, fontSize: 10 },
+        textStyle: { color: c.textMuted, fontSize: fs(10) },
       },
     ],
     xAxis: {
       type: "category",
       data: distLabels,
       axisLine: { lineStyle: { color: c.axisLine } },
-      axisLabel: { color: c.textMuted, fontSize: 10 },
+      axisLabel: { color: c.textMuted, fontSize: fs(10) },
     },
     yAxis: [
       {
         type: "value",
         name: speedUnit,
-        nameTextStyle: { color: c.textMuted, fontSize: 11 },
+        nameTextStyle: { color: c.textMuted, fontSize: fs(11) },
         splitLine: { lineStyle: { color: c.splitLine } },
-        axisLabel: { color: c.textMuted, fontSize: 10 },
+        axisLabel: { color: c.textMuted, fontSize: fs(10) },
       },
       {
         type: "value",
         name: chartMode === "delta" ? `Δ Rake (${lengthUnit})` : `Rake (${lengthUnit})`,
-        nameTextStyle: { color: c.textMuted, fontSize: 11 },
+        nameTextStyle: { color: c.textMuted, fontSize: fs(11) },
         splitLine: { show: false },
-        axisLabel: { color: c.textMuted, fontSize: 10 },
+        axisLabel: { color: c.textMuted, fontSize: fs(10) },
       },
     ],
     series: speedRakeSeries,

@@ -75,11 +75,32 @@ def test_import_idempotency_upload_and_baseline(temp_db: Path, tmp_path: Path) -
 def test_real_daytona_import_and_fuel_matched_compare(temp_db: Path) -> None:
     with TestClient(app) as client:
         r_base = client.post("/api/sessions/import", json={"file_path": str(REAL_BASE_IBT)})
-        r_mod = client.post("/api/sessions/import", json={"file_path": str(REAL_MOD_IBT)})
         assert r_base.status_code == 200
-        assert r_mod.status_code == 200
-
         base_id = r_base.json()["session_id"]
+
+        # With only 1 session imported, simulation starts uncalibrated
+        r_sim_uncal = client.post(
+            "/api/simulate",
+            json={
+                "session_id": base_id,
+                "click_deltas": {
+                    "rear_wing_deg": -1,
+                    "front_arb_blades": -2,
+                    "rear_arb_blades": -2,
+                    "rear_bump_gap_mm": -4,
+                },
+                "use_calibration": True,
+            },
+        )
+        assert r_sim_uncal.status_code == 200
+        sim_uncal = r_sim_uncal.json()
+        assert sim_uncal["calibration"]["status"] == "uncalibrated"
+        assert len(sim_uncal["garage_change_sheet"]["changes"]) == 4
+        assert len(sim_uncal["race_engineer_summary"]) >= 3
+
+        # Importing the 2nd Daytona session automatically runs Auto-RSI Calibration
+        r_mod = client.post("/api/sessions/import", json={"file_path": str(REAL_MOD_IBT)})
+        assert r_mod.status_code == 200
         mod_id = r_mod.json()["session_id"]
 
         r_cmp = client.get(f"/api/sessions/compare?base_id={base_id}&mod_id={mod_id}&match_fuel=true")
@@ -105,44 +126,26 @@ def test_real_daytona_import_and_fuel_matched_compare(temp_db: Path) -> None:
 
         assert cmp_data["rsi_pair_eligibility"]["eligible_for_rsi_calibration"] is True
 
-        # Phase 2 API: Uncalibrated simulation -> Calibration -> Calibrated simulation
-        r_sim_uncal = client.post(
-            "/api/simulate",
-            json={
-                "session_id": base_id,
-                "click_deltas": {
-                    "rear_wing_deg": -1,
-                    "front_arb_blades": -2,
-                    "rear_arb_blades": -2,
-                    "rear_bump_gap_mm": -4,
-                },
-                "use_calibration": True,
-            },
-        )
-        assert r_sim_uncal.status_code == 200
-        sim_uncal = r_sim_uncal.json()
-        assert sim_uncal["calibration"]["status"] == "uncalibrated"
-        assert len(sim_uncal["garage_change_sheet"]["changes"]) == 4
-        assert len(sim_uncal["race_engineer_summary"]) >= 3
-
-        r_cal = client.post(
-            "/api/calibrate",
-            json={
-                "car_path": "fordmustanggt3",
-                "pairs": [{"base_id": base_id, "mod_id": mod_id}],
-            },
-        )
-        assert r_cal.status_code == 200
-        cal_data = r_cal.json()
-        assert cal_data["accepted"] is True
-        assert cal_data["rh_rmse_after_mm"] <= cal_data["rh_rmse_before_mm"]
-
         r_status = client.get("/api/calibration/fordmustanggt3?track_name=daytona%202011%20road")
         assert r_status.status_code == 200
         st_data = r_status.json()
         assert st_data["active"]["status"] == "calibrated_car_track"
+        assert len(st_data["audits"]) >= 1
+        assert st_data["audits"][0]["accepted"] is True
+        assert st_data["audits"][0]["pred_rh_rmse_after_mm"] <= st_data["audits"][0]["pred_rh_rmse_before_mm"]
         assert st_data["observed_bounds"]["rear_wing_deg"]["min_observed"] == pytest.approx(1.0)
         assert st_data["observed_bounds"]["rear_wing_deg"]["max_observed"] == pytest.approx(2.0)
+
+        r_sim_off = client.post(
+            "/api/simulate",
+            json={
+                "session_id": base_id,
+                "click_deltas": {"rear_wing_deg": -1, "rear_bump_gap_mm": -4},
+                "use_calibration": False,
+            },
+        )
+        assert r_sim_off.status_code == 200
+        assert r_sim_off.json()["calibration"]["status"] == "uncalibrated"
 
         r_sim_cal = client.post(
             "/api/simulate",
@@ -154,3 +157,63 @@ def test_real_daytona_import_and_fuel_matched_compare(temp_db: Path) -> None:
         )
         assert r_sim_cal.status_code == 200
         assert r_sim_cal.json()["calibration"]["status"] == "calibrated_car_track"
+
+
+def test_user_settings_persistence_and_validation(temp_db: Path) -> None:
+    with TestClient(app) as client:
+        r_init = client.get("/api/settings")
+        assert r_init.status_code == 200
+        init_payload = r_init.json()
+        assert init_payload["has_saved_settings"] is False
+        assert init_payload["settings"] == {
+            "units": "metric",
+            "theme": "S4SGoldBlue",
+            "font_scale": 1.0,
+            "high_contrast": False,
+            "default_tab": "reader",
+            "show_experimental_tabs": False,
+        }
+
+        r_put = client.put(
+            "/api/settings",
+            json={
+                "units": "standard",
+                "font_scale": 1.3,
+                "high_contrast": True,
+                "theme": "StealthDark",
+                "default_tab": "setup",
+                "show_experimental_tabs": True,
+            },
+        )
+        assert r_put.status_code == 200
+        put_payload = r_put.json()
+        assert put_payload["has_saved_settings"] is True
+        assert put_payload["settings"] == {
+            "units": "standard",
+            "theme": "StealthDark",
+            "font_scale": 1.3,
+            "high_contrast": True,
+            "default_tab": "setup",
+            "show_experimental_tabs": True,
+        }
+
+        r_read = client.get("/api/settings")
+        assert r_read.status_code == 200
+        assert r_read.json()["has_saved_settings"] is True
+        assert r_read.json()["settings"]["units"] == "standard"
+        assert r_read.json()["settings"]["font_scale"] == pytest.approx(1.3)
+
+        # Partial update with integer JSON 1 for font_scale should preserve existing fields
+        r_partial = client.put("/api/settings", json={"font_scale": 1})
+        assert r_partial.status_code == 200
+        partial_settings = r_partial.json()["settings"]
+        assert partial_settings["font_scale"] == pytest.approx(1.0)
+        assert partial_settings["units"] == "standard"
+        assert partial_settings["high_contrast"] is True
+
+        # Invalid units or font_scale should be rejected with 422
+        r_bad_unit = client.put("/api/settings", json={"units": "furlongs"})
+        assert r_bad_unit.status_code == 422
+
+        r_bad_scale = client.put("/api/settings", json={"font_scale": 5.0})
+        assert r_bad_scale.status_code == 422

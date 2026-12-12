@@ -28,7 +28,13 @@ class SetupParameterSpec(BaseModel):
 
     key: str
     label: str
-    category: Literal["Aero Platform", "Springs & Bump Stops", "Anti-Roll Bars", "Brakes & Diff"]
+    category: Literal[
+        "Aero Platform",
+        "Springs & Bump Stops",
+        "Anti-Roll Bars",
+        "Brakes & Diff",
+        "Shocks & Dampers",
+    ]
     unit: str
     step: float
     min_val: float
@@ -64,6 +70,20 @@ class CarPhysicalPriors(BaseModel):
     front_arb_base_roll_nm_deg: float = 320.0
     rear_arb_base_roll_nm_deg: float = 240.0
     min_legal_static_rh_mm: float = 50.0
+    # Aero downforce (CL*A), drag (CD*A), and straight-line speed priors (GT3 defaults)
+    base_cl_a_front_m2: float = 0.56
+    base_cl_a_rear_m2: float = 0.74
+    base_cd_a_m2: float = 0.68
+    wing_cd_a_per_deg: float = 0.018
+    rake_cl_a_front_per_mm: float = 0.0045
+    rake_cd_a_per_mm: float = 0.0020
+    ref_wing_deg: float = 2.0
+    engine_power_kw: float = 395.0
+    rolling_resistance_coeff: float = 0.015
+    discipline: Literal["gt3", "nascar_nextgen"] = "gt3"
+    lr_rh_sensor_offset_mm: float = 0.0
+    has_adjustable_wing: bool = True
+    has_bump_rubber_gap: bool = True
 
 
 class CanonicalGT3Setup(BaseModel):
@@ -85,20 +105,62 @@ class CanonicalGT3Setup(BaseModel):
     static_rake_mm: float
     rear_wing_deg: float
 
-    # V1 Springs & Bump Stops
+    # V1 Springs & Bump Stops (corner springs, collars, ARB attach, weights & shocks for asymmetric oval cars)
     front_spring_n_mm: float
     rear_spring_n_mm: float
+    lf_spring_n_mm: float | None = None
+    rf_spring_n_mm: float | None = None
+    lr_spring_n_mm: float | None = None
+    rr_spring_n_mm: float | None = None
+    lf_collar_mm: float | None = None
+    rf_collar_mm: float | None = None
+    lr_collar_mm: float | None = None
+    rr_collar_mm: float | None = None
+    cross_weight_pct: float | None = None
+    nose_weight_pct: float | None = None
+    lf_corner_weight_n: float | None = None
+    rf_corner_weight_n: float | None = None
+    lr_corner_weight_n: float | None = None
+    rr_corner_weight_n: float | None = None
     front_bump_gap_mm: float
     rear_bump_gap_mm: float
 
     # V1 Mechanical Balance (ARBs, Brakes, Diff)
     front_arb_blades: float
     rear_arb_blades: float
+    front_arb_attached: bool | None = None
+    rear_arb_attached: bool | None = None
     yaml_brake_bias_pct: float
     effective_brake_bias_pct: float
     brake_bias_source: Literal["live_telemetry", "yaml_garage"] = "yaml_garage"
     brake_bias_override_delta_pct: float = 0.0
     diff_preload_nm: float
+
+    # 4-Corner Shocks & Dampers (optional; populated for Next Gen & V2 cars)
+    lf_ls_comp: float | None = None
+    lf_hs_comp: float | None = None
+    lf_hs_comp_slope: float | None = None
+    lf_ls_reb: float | None = None
+    lf_hs_reb: float | None = None
+    lf_hs_reb_slope: float | None = None
+    rf_ls_comp: float | None = None
+    rf_hs_comp: float | None = None
+    rf_hs_comp_slope: float | None = None
+    rf_ls_reb: float | None = None
+    rf_hs_reb: float | None = None
+    rf_hs_reb_slope: float | None = None
+    lr_ls_comp: float | None = None
+    lr_hs_comp: float | None = None
+    lr_hs_comp_slope: float | None = None
+    lr_ls_reb: float | None = None
+    lr_hs_reb: float | None = None
+    lr_hs_reb_slope: float | None = None
+    rr_ls_comp: float | None = None
+    rr_hs_comp: float | None = None
+    rr_hs_comp_slope: float | None = None
+    rr_ls_reb: float | None = None
+    rr_hs_reb: float | None = None
+    rr_hs_reb_slope: float | None = None
 
     # iRacing's own AeroBalanceCalc snapshot (when provided in YAML)
     iracing_front_downforce_pct: float | None = None

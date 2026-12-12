@@ -21,9 +21,24 @@ from app.db import (
     list_track_profiles,
     upsert_track_profile,
 )
+from app.physics.aero_forces import (
+    WeatherInput,
+    estimate_measured_aero_from_lap,
+    extract_weather_from_session,
+    simulate_aero_forces_and_speed,
+)
+from app.physics.aero_platform import CalibrationMultipliers
 from app.physics.corners import CornerImpactItem
 from app.physics.mechanical_balance import compute_baseline_understeer_deg, segment_corner_phases
-from app.physics.simulator import run_simulation
+from app.physics.nextgen_chassis import (
+    classify_track_type,
+    plan_collar_clicks_for_goal,
+)
+from app.physics.shock_analyzer import (
+    analyze_shocks_with_guide,
+    compute_lap_shock_histograms_from_profile,
+)
+from app.physics.simulator import apply_setup_changes, run_simulation
 
 _FILENAME_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s+(\d{2}-\d{2}-\d{2})")
 _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
@@ -211,6 +226,7 @@ class EngineerReportResponse(BaseModel):
     spin_incident_laps: list[int]
     headline_verdict: str
     calibration: dict[str, Any]
+    aero_telemetry: dict[str, Any] | None = None
     stint_analysis: StintAnalysis
     experiments: list[SpeedExperiment] = Field(default_factory=list)
     health_checks: list[HealthCheckItem]
@@ -220,101 +236,7 @@ class EngineerReportResponse(BaseModel):
     available_compare_sessions: list[dict[str, Any]]
     corners: list[CornerDiagnosticItem]
     transfer_memory: TrackTransferMemory
-
-
-_TARGET_ARCHETYPES: tuple[dict[str, Any], ...] = (
-    {
-        "id": "high_speed_oval",
-        "label": "High-Speed Oval / 1.5-Mile Tri-Oval (e.g. Kansas / Kentucky)",
-        "description": "Sustained high lateral G on banking with minimal heavy braking; aero platform & right-side tire load rule the lap.",
-        "reference_metrics": {
-            "max_speed_kph": 285.0,
-            "mean_speed_kph": 255.0,
-            "full_throttle_pct": 85.0,
-            "heavy_braking_pct": 0.5,
-            "high_speed_corner_pct": 55.0,
-            "slow_corner_pct": 0.0,
-            "curb_bump_severity": 10.0,
-        },
-        "transfers_directly": [
-            "How your vehicle responds per click (Car-Global RSI multipliers for pitch, bump-stop stiffness, and aero shift).",
-            "Keeping right-rear / banking platform off the floor without slapping bump stops abruptly mid-corner.",
-            "Using front-vs-rear spring split to hold nose attitude stable on long high-G throttle runs.",
-        ],
-        "re_tune_on_arrival": [
-            "Left-vs-right cross-weight, asymmetric spring/camber splits, and right-side bump gaps for banking progression (e.g., Kansas progressive vs Kentucky flat-ish T1-2).",
-            "Remove road-course brake bias & slow-hairpin ARB compromises.",
-            "Re-check right-front / right-rear hot tire temp spread after a 10-lap green run.",
-        ],
-    },
-    {
-        "id": "high_speed_roval",
-        "label": "High-Speed Roval / Banking (e.g. Daytona / Charlotte Roval)",
-        "description": "280+ km/h banked straights paired with hard threshold braking zones and curb-heavy chicanes.",
-        "reference_metrics": {
-            "max_speed_kph": 281.0,
-            "mean_speed_kph": 212.0,
-            "full_throttle_pct": 81.0,
-            "heavy_braking_pct": 10.0,
-            "high_speed_corner_pct": 35.0,
-            "slow_corner_pct": 10.0,
-            "curb_bump_severity": 25.0,
-        },
-        "transfers_directly": [
-            "Full aerodynamic platform targets (wing angle, banking floor margin, and front braking splitter clearance).",
-            "Rear bump-gap window (enough support for banking, enough free travel for chicane curbs).",
-            "Spring balance that kills throttle nose-lift while letting slow infield turns rotate cleanly.",
-        ],
-        "re_tune_on_arrival": [
-            "Adjust front bump gap 1–2 mm for the hardest braking zone bump profile at the new track.",
-            "Fine-tune ARBs 1 click either way for infield-to-chicane priority.",
-        ],
-    },
-    {
-        "id": "fast_road",
-        "label": "Fast Flowing Road Course (e.g. Watkins Glen / Road America)",
-        "description": "High-speed sweepers, moderate braking zones, and sustained aero load without steep oval banking.",
-        "reference_metrics": {
-            "max_speed_kph": 265.0,
-            "mean_speed_kph": 182.0,
-            "full_throttle_pct": 66.0,
-            "heavy_braking_pct": 12.0,
-            "high_speed_corner_pct": 24.0,
-            "slow_corner_pct": 14.0,
-            "curb_bump_severity": 22.0,
-        },
-        "transfers_directly": [
-            "Your calibrated pitch/roll sensitivities (Car-Global RSI) and preferred front/rear spring balance.",
-            "Entry stability target (zero braking countersteer snaps) and exit anti-squat control.",
-        ],
-        "re_tune_on_arrival": [
-            "Expect less banking compression—often +1–2° wing and slightly softer bump gaps work better without banking bottoming.",
-            "Focus on high-speed aero balance rather than extreme top-speed trim.",
-        ],
-    },
-    {
-        "id": "technical_road",
-        "label": "Technical / Heavy-Braking Circuit (e.g. Sebring / Long Beach)",
-        "description": "Heavy braking zones, slow hairpins, and rough bumps/curbs where mechanical grip beats top speed.",
-        "reference_metrics": {
-            "max_speed_kph": 242.0,
-            "mean_speed_kph": 142.0,
-            "full_throttle_pct": 48.0,
-            "heavy_braking_pct": 20.0,
-            "high_speed_corner_pct": 10.0,
-            "slow_corner_pct": 28.0,
-            "curb_bump_severity": 32.0,
-        },
-        "transfers_directly": [
-            "Mechanical balance habits: front/rear spring split for rotation, ARB balance, and brake bias confidence.",
-            "Bumpy chicane curb rules (avoid over-tight rear bump gaps that skip over kerbs).",
-        ],
-        "re_tune_on_arrival": [
-            "Move up in rear wing angle (+2 to +4°) — top speed matters far less than cornering & braking grip.",
-            "Open bump gaps and soften springs slightly if bumps/kerbs overwhelm the tire contact patch.",
-        ],
-    },
-)
+    watch_metric_alerts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _session_chronological_key(session: dict[str, Any]) -> tuple[str, str, int]:
@@ -430,7 +352,7 @@ def _parse_float_list(raw: Any) -> list[float]:
 
 
 def _parse_tire_snapshot(raw_car_setup: dict[str, Any]) -> dict[str, Any]:
-    ta = raw_car_setup.get("TiresAero") or {}
+    ta = raw_car_setup.get("TiresAero") or raw_car_setup.get("Tires") or {}
     corners = ("LeftFront", "RightFront", "LeftRear", "RightRear")
     temps_by_corner: dict[str, float] = {}
     tread_min_by_corner: dict[str, float] = {}
@@ -552,8 +474,13 @@ def refresh_track_profile_for_session(session_id: int, db_path: Any = None) -> d
         "rear_wing_deg": best_setup.rear_wing_deg,
         "front_rh_mm": best_setup.front_rh_mm,
         "rear_rh_mm": best_setup.rear_rh_mm,
+        "cross_weight_pct": best_setup.cross_weight_pct,
         "front_spring_n_mm": best_setup.front_spring_n_mm,
         "rear_spring_n_mm": best_setup.rear_spring_n_mm,
+        "lf_spring_n_mm": best_setup.lf_spring_n_mm,
+        "rf_spring_n_mm": best_setup.rf_spring_n_mm,
+        "lr_spring_n_mm": best_setup.lr_spring_n_mm,
+        "rr_spring_n_mm": best_setup.rr_spring_n_mm,
         "front_bump_gap_mm": best_setup.front_bump_gap_mm,
         "rear_bump_gap_mm": best_setup.rear_bump_gap_mm,
         "front_arb_blades": best_setup.front_arb_blades,
@@ -631,22 +558,25 @@ def _build_health_checks(
 
     checks: list[HealthCheckItem] = []
 
-    # 1. High-Speed / Banking Floor Clearance
+    # 1. High-Speed / Banking Floor Clearance (checks both RR and rub-block-adjusted LR)
     hs_mask = spd >= 65.0
     if int(np.sum(hs_mask)) < 20 and spd.size > 0:
         hs_mask = spd >= float(np.percentile(spd, 80))
     hs_min_rr = float(np.min(rr_rh[hs_mask])) if np.any(hs_mask) else float(np.min(rr_rh))
     hs_min_lr = float(np.min(lr_rh[hs_mask])) if np.any(hs_mask) else float(np.min(lr_rh))
+    hs_min_rear = min(hs_min_rr, hs_min_lr)
     hs_bottom_pct = float(np.mean(np.minimum(lr_rh[hs_mask], rr_rh[hs_mask]) <= 0.0) * 100.0) if np.any(hs_mask) else 0.0
     hs_rake = float(np.mean(rake[hs_mask])) if np.any(hs_mask) else float(np.mean(rake))
     raw_bot_pct = float(selected_lap.get("bottoming_pct") or 0.0)
     raw_min_rr = float(selected_lap["min_rr_mm"]) if selected_lap.get("min_rr_mm") is not None else hs_min_rr
-    effective_hs_min_rr = min(hs_min_rr, raw_min_rr) if hs_min_rr < 2.0 else hs_min_rr
+    raw_min_lr = float(selected_lap["min_lr_mm"]) if selected_lap.get("min_lr_mm") is not None else hs_min_lr
+    raw_min_rear = min(raw_min_rr, raw_min_lr)
+    effective_hs_min_rear = min(hs_min_rear, raw_min_rear) if hs_min_rear < 2.0 else hs_min_rear
 
-    if hs_bottom_pct > 0.05 or effective_hs_min_rr <= 0.5 or (raw_bot_pct > 0.05 and hs_min_rr < 2.5):
+    if hs_bottom_pct > 0.05 or effective_hs_min_rear <= 0.5 or (raw_bot_pct > 0.05 and hs_min_rear < 2.5):
         c1_status: CheckStatus = "action"
         c1_head = "Rear floor is kissing or scraping the track at high speed"
-    elif hs_min_rr < 2.0:
+    elif hs_min_rear < 2.0:
         c1_status = "watch"
         c1_head = "High-speed rear clearance is tight—keep an eye on fuel/bump sensitivity"
     else:
@@ -659,8 +589,8 @@ def _build_health_checks(
             title="High-Speed / Banking Floor Clearance",
             status=c1_status,
             headline=c1_head,
-            metric_value=f"Min RR +{hs_min_rr:.1f} mm • HS Bottoming {max(hs_bottom_pct, 0.0):.2f}%",
-            target_range="Min RR >= +2.0 mm, 0.0% HS bottoming",
+            metric_value=f"Min RR +{hs_min_rr:.1f} mm • LR {hs_min_lr:+.1f} mm • HS Bottoming {max(hs_bottom_pct, 0.0):.2f}%",
+            target_range="Min RR & LR >= +2.0 mm, 0.0% HS bottoming",
             explanation=(
                 "High-speed downforce and banking compression pull the rear toward the asphalt. "
                 "When the floor hits 0 mm, airflow stalls and makes the rear unpredictable."
@@ -668,7 +598,7 @@ def _build_health_checks(
             evidence=[
                 f"High-speed (>234 km/h) minimum ride height: RR {hs_min_rr:.2f} mm, LR {hs_min_lr:.2f} mm.",
                 f"High-speed aero rake averages {hs_rake:+.2f} mm (rear minus front).",
-                f"Full-lap raw 60Hz bottoming: {raw_bot_pct:.2f}% (min RR anywhere on lap: {raw_min_rr:.2f} mm).",
+                f"Full-lap raw 60Hz bottoming: {raw_bot_pct:.2f}% (min RR/LR anywhere on lap: {raw_min_rr:.2f}/{raw_min_lr:.2f} mm).",
             ],
         )
     )
@@ -736,38 +666,57 @@ def _build_health_checks(
     max_corner_bs = worst_corner_bs.rear_bump_stop_pct if worst_corner_bs else full_rear_bs_pct
     heavy_bs_corners = [c.short_label for c in non_bank_corners if c.rear_bump_stop_pct >= 12.0]
 
-    if max_corner_bs >= 22.0 or full_rear_bs_pct >= 42.0:
-        c3_status: CheckStatus = "action"
-        c3_head = "Rear is slamming onto the bump stops in corners/chicanes"
-    elif max_corner_bs >= 12.0 or full_rear_bs_pct >= 36.0:
-        c3_status = "watch"
-        c3_head = "Moderate rear bump-stop contact over corner/curb compressions"
+    if not priors.has_bump_rubber_gap:
+        c3_status: CheckStatus = "optimized"
+        c3_head = "Coil-spring suspension platform (no garage Bump Rubber Gap knob)"
+        c3_metric = "Coil Springs Only"
+        c3_target = "Managed via corner springs & shock collar offset"
+        c3_exp = "NASCAR Next Gen runs direct coil springs and Shock Collar Offsets rather than a separate GT3 bump-rubber gap slider."
+        c3_ev = [
+            f"Active coil springs: LF {setup.lf_spring_n_mm or setup.front_spring_n_mm:.0f}, "
+            f"RF {setup.rf_spring_n_mm or setup.front_spring_n_mm:.0f}, "
+            f"LR {setup.lr_spring_n_mm or setup.rear_spring_n_mm:.0f}, "
+            f"RR {setup.rr_spring_n_mm or setup.rear_spring_n_mm:.0f} N/mm."
+        ]
+        heavy_bs_corners = []
     else:
-        c3_status = "optimized"
-        c3_head = "Rear suspension stays off the bump stops through chicanes & curbs"
+        if max_corner_bs >= 22.0 or full_rear_bs_pct >= 42.0:
+            c3_status = "action"
+            c3_head = "Rear is slamming onto the bump stops in corners/chicanes"
+        elif max_corner_bs >= 12.0 or full_rear_bs_pct >= 36.0:
+            c3_status = "watch"
+            c3_head = "Moderate rear bump-stop contact over corner/curb compressions"
+        else:
+            c3_status = "optimized"
+            c3_head = "Rear suspension stays off the bump stops through chicanes & curbs"
 
-    bs_source_note = "direct 60Hz shock deflection" if has_direct_shock else "ride-height compression estimate"
+        bs_source_note = "direct 60Hz shock deflection" if has_direct_shock else "ride-height compression estimate"
+        c3_metric = f"Corner Peak Rear BS {max_corner_bs:.1f}% • Full Lap {full_rear_bs_pct:.1f}%"
+        c3_target = "Slow/Medium corners < 12% rear bump-stop contact"
+        c3_exp = (
+            "Too small a Rear Bump Rubber Gap forces the rear axle onto rock-hard rubber stops over curbs "
+            "and chicanes, making the back end hop and forcing extra steering corrections."
+        )
+        c3_ev = [
+            f"Rear Bump Rubber Gap = {setup.rear_bump_gap_mm:.0f} mm (measured via {bs_source_note}).",
+            (
+                f"Highest non-banking rear bump-stop usage: {worst_corner_bs.label} ({worst_corner_bs.rear_bump_stop_pct:.1f}%)."
+                if worst_corner_bs
+                else f"Full-lap rear bump-stop duty cycle: {full_rear_bs_pct:.1f}%."
+            ),
+            f"Full-lap duty cycle: Front {full_front_bs_pct:.1f}% | Rear {full_rear_bs_pct:.1f}%.",
+        ]
+
     checks.append(
         HealthCheckItem(
             key="bump_stop_compliance",
             title="Bump-Stop Usage & Curb Compliance",
             status=c3_status,
             headline=c3_head,
-            metric_value=f"Corner Peak Rear BS {max_corner_bs:.1f}% • Full Lap {full_rear_bs_pct:.1f}%",
-            target_range="Slow/Medium corners < 12% rear bump-stop contact",
-            explanation=(
-                "Too small a Rear Bump Rubber Gap forces the rear axle onto rock-hard rubber stops over curbs "
-                "and chicanes, making the back end hop and forcing extra steering corrections."
-            ),
-            evidence=[
-                f"Rear Bump Rubber Gap = {setup.rear_bump_gap_mm:.0f} mm (measured via {bs_source_note}).",
-                (
-                    f"Highest non-banking rear bump-stop usage: {worst_corner_bs.label} ({worst_corner_bs.rear_bump_stop_pct:.1f}%)."
-                    if worst_corner_bs
-                    else f"Full-lap rear bump-stop duty cycle: {full_rear_bs_pct:.1f}%."
-                ),
-                f"Full-lap duty cycle: Front {full_front_bs_pct:.1f}% | Rear {full_rear_bs_pct:.1f}%.",
-            ],
+            metric_value=c3_metric,
+            target_range=c3_target,
+            explanation=c3_exp,
+            evidence=c3_ev,
             affected_corners=heavy_bs_corners,
         )
     )
@@ -954,6 +903,8 @@ def _build_health_checks(
 
     diag_flags = {
         "hs_min_rr": hs_min_rr,
+        "hs_min_lr": hs_min_lr,
+        "hs_min_rear": hs_min_rear,
         "hs_bottom_pct": hs_bottom_pct,
         "clean_min_split": clean_min_split,
         "max_corner_bs": max_corner_bs,
@@ -993,13 +944,20 @@ def _build_recommendations(
     ) -> SetupRecommendation | None:
         changes_list: list[dict[str, Any]] = []
         summary_bits: list[str] = []
-        full_targets = {s.key: float(getattr(setup, s.key)) for s in adapter.parameter_specs()}
+        full_targets = {
+            s.key: float(getattr(setup, s.key))
+            for s in adapter.parameter_specs()
+            if getattr(setup, s.key) is not None
+        }
 
         for k, raw_to in knob_targets.items():
             if k not in specs:
                 continue
             spec = specs[k]
-            cur_val = float(getattr(setup, k))
+            raw_cur = getattr(setup, k)
+            if raw_cur is None:
+                continue
+            cur_val = float(raw_cur)
             snapped = _step_round(raw_to, spec.step, spec.min_val, spec.max_val)
             delta = round(snapped - cur_val, 3)
             if abs(delta) < 1e-6:
@@ -1036,26 +994,59 @@ def _build_recommendations(
         )
 
     prio = 1
+    is_nextgen = adapter.priors.discipline == "nascar_nextgen"
+    track_info = flags.get("track_info") or {}
+    has_braking = float(track_info.get("brake_pct", 10.0)) >= 2.0
+    front_arb_ok = setup.front_arb_attached is not False
+    rear_arb_ok = setup.rear_arb_attached is not False
 
     # Priority 1A: High-Speed / Banking Bottoming (when not already fighting over-tight bump stops)
     if by_key["banking_floor"].status == "action" and by_key["bump_stop_compliance"].status != "action":
-        new_gap = setup.rear_bump_gap_mm - 5.0 if setup.rear_bump_gap_mm >= 24.0 else setup.rear_bump_gap_mm - 3.0
-        rec = _make_rec(
-            "cure_banking_bottoming",
-            prio,
-            "Support the Rear Floor on High-Speed Banking",
-            {"rear_bump_gap_mm": new_gap},
-            "Tighten Rear Bump Rubber Gap so high-speed downforce catches the rear slightly earlier before RR hits 0 mm.",
-            by_key["banking_floor"].evidence[:2],
-            "Going too tight (below ~19 mm) will cause bouncing over chicane curbs.",
-        )
+        if "rear_bump_gap_mm" in specs:
+            new_gap = setup.rear_bump_gap_mm - 5.0 if setup.rear_bump_gap_mm >= 24.0 else setup.rear_bump_gap_mm - 3.0
+            rec = _make_rec(
+                "cure_banking_bottoming",
+                prio,
+                "Support the Rear Floor on High-Speed Banking",
+                {"rear_bump_gap_mm": new_gap},
+                "Tighten Rear Bump Rubber Gap so high-speed downforce catches the rear slightly earlier before RR hits 0 mm.",
+                by_key["banking_floor"].evidence[:2],
+                "Going too tight (below ~19 mm) will cause bouncing over chicane curbs.",
+            )
+        elif is_nextgen and "lr_collar_mm" in specs and "rr_collar_mm" in specs:
+            collar_targets, pred = plan_collar_clicks_for_goal(setup, "raise_rear", 1)
+            target_bank: dict[str, float] = dict(collar_targets)
+            if flags.get("hs_min_lr", 99.0) <= flags.get("hs_min_rr", 99.0) and "lr_spring_n_mm" in specs and setup.lr_spring_n_mm is not None:
+                target_bank["lr_spring_n_mm"] = setup.lr_spring_n_mm + 17.5
+                why_bank = (
+                    f"LR rub-block clearance (-0.5\" adjusted) is hitting the track at speed—back LR/RR collars out -1 mm "
+                    f"(pred RR {pred['rr_rh_mm']:.1f} mm, CW {pred['cross_weight_pct']:.1f}%) and stiffen LR spring +17.5 N/mm."
+                )
+            elif "rr_spring_n_mm" in specs and setup.rr_spring_n_mm is not None:
+                target_bank["rr_spring_n_mm"] = setup.rr_spring_n_mm + 17.5
+                why_bank = (
+                    f"RR floor is scraping in high-speed banking—back LR/RR collars out -1 mm "
+                    f"(pred RR {pred['rr_rh_mm']:.1f} mm, CW {pred['cross_weight_pct']:.1f}%) and stiffen RR spring +17.5 N/mm."
+                )
+            else:
+                why_bank = f"Back LR/RR Shock Collars out -1 mm to raise rear clearance (pred RR {pred['rr_rh_mm']:.1f} mm)."
+            rec = _make_rec(
+                "cure_banking_bottoming",
+                prio,
+                "Raise Rear Perches & Rub-Block Support on Banking",
+                target_bank,
+                why_bank,
+                by_key["banking_floor"].evidence[:2],
+                "Adds slight rear aero drag—check straightaway mph vs corner-exit stability.",
+            )
+        else:
+            rec = None
         if rec:
             recs.append(rec)
             prio += 1
 
-    # Priority 1B: Over-tight Rear Bump Stops slamming on curbs/chicanes
-    if by_key["bump_stop_compliance"].status == "action":
-        # Open partway back toward 19-20 mm so curbs clear while keeping banking off 0 mm
+    # Priority 1B: Over-tight Rear Bump Stops slamming on curbs/chicanes (GT3 / bump-stop cars)
+    if by_key["bump_stop_compliance"].status == "action" and "rear_bump_gap_mm" in specs:
         delta_open = 5.0 if setup.rear_bump_gap_mm <= 16.0 else 4.0
         rec = _make_rec(
             "open_rear_bump_gap",
@@ -1070,9 +1061,9 @@ def _build_recommendations(
             recs.append(rec)
             prio += 1
 
-    # Priority 2: Front Splitter Clearance Under Heavy Braking
+    # Priority 2: Front Splitter Clearance Under Heavy Braking / Banking
     if by_key["splitter_margin"].status in ("action", "watch"):
-        if setup.front_bump_gap_mm >= 6.0:
+        if "front_bump_gap_mm" in specs and setup.front_bump_gap_mm >= 6.0:
             step_tight = 2.0 if by_key["splitter_margin"].status == "action" else 1.0
             rec = _make_rec(
                 "protect_front_splitter",
@@ -1083,16 +1074,37 @@ def _build_recommendations(
                 by_key["splitter_margin"].evidence[:2],
                 "Adds slight entry stability and prevents aero stall below 2 mm.",
             )
-        else:
+        elif is_nextgen and "lf_collar_mm" in specs and "rf_collar_mm" in specs:
+            collar_targets, pred = plan_collar_clicks_for_goal(setup, "raise_front", 1)
+            target_front: dict[str, float] = dict(collar_targets)
+            why_front = (
+                f"Front nose clearance is bottoming into the asphalt. Back LF & RF Shock Collars out -1 mm "
+                f"(pred LF {pred['lf_rh_mm']:.1f} mm, RF {pred['rf_rh_mm']:.1f} mm, CW {pred['cross_weight_pct']:.1f}%)."
+            )
+            if "rf_spring_n_mm" in specs and setup.rf_spring_n_mm is not None and setup.rf_spring_n_mm + 17.5 <= specs["rf_spring_n_mm"].max_val:
+                target_front["rf_spring_n_mm"] = setup.rf_spring_n_mm + 17.5
+                why_front += " Plus +17.5 N/mm RF spring for extra banking support."
+            rec = _make_rec(
+                "protect_front_splitter_rh",
+                prio,
+                "Raise Front Perches (-1 mm Collars) for Nose Clearance",
+                target_front,
+                why_front,
+                by_key["splitter_margin"].evidence[:2],
+                "Shifts static aero slightly rearward; check turn-in bite.",
+            )
+        elif "front_rh_mm" in specs:
             rec = _make_rec(
                 "protect_front_splitter_rh",
                 prio,
                 "Add Braking Splitter Clearance",
                 {"front_rh_mm": setup.front_rh_mm + 1.0},
-                "Front bump gap is already tight (<=5 mm), so +1 mm static front height preserves nose clearance.",
+                "Raise static front ride height +1.0 mm to preserve front splitter clearance under load.",
                 by_key["splitter_margin"].evidence[:2],
                 "Slightly shifts static aero balance rearward.",
             )
+        else:
+            rec = None
         if rec:
             recs.append(rec)
             prio += 1
@@ -1100,70 +1112,126 @@ def _build_recommendations(
     # Priority 3: Rear Stability / Countersteer / Spins
     if by_key["rear_stability"].status == "action":
         target_map: dict[str, float] = {}
-        if setup.rear_arb_blades > specs["rear_arb_blades"].min_val:
+        if is_nextgen and "lf_collar_mm" in specs and "rf_collar_mm" in specs:
+            target_map, pred = plan_collar_clicks_for_goal(setup, "add_wedge", 1)
+            why_stab = (
+                f"Use matched front collar clicks (+1 mm LF, -1 mm RF) to add wedge "
+                f"(pred Cross Weight {pred['cross_weight_pct']:.1f}%, {pred['d_cross_weight_pct']:+.2f}%) and calm exit/center looseness."
+            )
+        elif rear_arb_ok and "rear_arb_blades" in specs and setup.rear_arb_blades > specs["rear_arb_blades"].min_val:
             target_map["rear_arb_blades"] = setup.rear_arb_blades - 1.0
-        elif setup.effective_brake_bias_pct + 0.5 <= specs["effective_brake_bias_pct"].max_val:
+            why_stab = (
+                "Keep your spring improvements intact and soften Rear ARB 1 click to stop abrupt rear snaps, "
+                "lower countersteer saves, and cool the right-rear tire."
+            )
+        elif has_braking and "effective_brake_bias_pct" in specs and setup.effective_brake_bias_pct + 0.5 <= specs["effective_brake_bias_pct"].max_val:
             target_map["effective_brake_bias_pct"] = setup.effective_brake_bias_pct + 0.5
+            why_stab = "Move brake bias +0.5% forward to stabilize turn-in braking."
+        else:
+            why_stab = ""
         rec = _make_rec(
             "calm_rear_snap",
             prio,
             "Calm the Tail & Cut Spin Risk Without Losing Exit Pitch",
             target_map,
-            (
-                "Keep your pitch/horseshoe spring improvements intact and soften Rear ARB 1 click to stop abrupt rear snaps, "
-                "lower countersteer saves, and cool the right-rear tire."
-            ),
+            why_stab,
             by_key["rear_stability"].evidence[:3],
             "Slightly less oversteer snap on entry/exit; keeps mid-corner mechanical grip high.",
-        )
+        ) if target_map else None
         if rec:
             recs.append(rec)
             prio += 1
 
     # Priority 4: Slow/Medium Corner Push OR Corner-Exit Squat (when tail is calm)
     if by_key["corner_balance"].status == "action" and by_key["rear_stability"].status != "action":
-        if flags["mean_us"] >= 0.20 and setup.front_arb_blades > specs["front_arb_blades"].min_val:
+        if flags["mean_us"] >= 0.20:
+            if is_nextgen and "lf_collar_mm" in specs and "rf_collar_mm" in specs:
+                wedge_targets, pred = plan_collar_clicks_for_goal(setup, "remove_wedge", 1)
+                rec = _make_rec(
+                    "cure_slow_push",
+                    prio,
+                    "Take Wedge Out via Collars for Center Rotation",
+                    wedge_targets,
+                    f"Dial -1 mm LF / +1 mm RF collars to take wedge out (pred Cross Weight {pred['cross_weight_pct']:.1f}%, {pred['d_cross_weight_pct']:+.2f}%) without dropping static ride height.",
+                    by_key["corner_balance"].evidence[:2],
+                    "Shifts mid/exit balance gently toward oversteer.",
+                )
+            elif front_arb_ok and "front_arb_blades" in specs and setup.front_arb_blades > specs["front_arb_blades"].min_val:
+                rec = _make_rec(
+                    "cure_slow_push",
+                    prio,
+                    "Unlock Front Grip in Slow/Medium Turns",
+                    {"front_arb_blades": setup.front_arb_blades - 1.0},
+                    "Softening Front ARB 1 click lets the outside front tire bite better at apex without lowering your braking ride heights.",
+                    by_key["corner_balance"].evidence[:2],
+                    "Shifts mid/exit balance gently toward rotation (oversteer).",
+                )
+            else:
+                rec = None
+            if rec:
+                recs.append(rec)
+                prio += 1
+        elif flags["mean_us"] <= -0.10:
+            if is_nextgen and "lf_collar_mm" in specs and "rf_collar_mm" in specs:
+                wedge_targets, pred = plan_collar_clicks_for_goal(setup, "add_wedge", 1)
+                rec = _make_rec(
+                    "calm_over_rotation",
+                    prio,
+                    "Add Wedge via Collars to Stabilize Over-Rotation",
+                    wedge_targets,
+                    f"Dial +1 mm LF / -1 mm RF collars to add wedge (pred Cross Weight {pred['cross_weight_pct']:.1f}%, {pred['d_cross_weight_pct']:+.2f}%) and settle mid-corner rotation.",
+                    by_key["corner_balance"].evidence[:2],
+                    "Slightly tighter center-of-corner feel.",
+                )
+            elif front_arb_ok and "front_arb_blades" in specs and setup.front_arb_blades < specs["front_arb_blades"].max_val:
+                rec = _make_rec(
+                    "calm_over_rotation",
+                    prio,
+                    "Stabilize Over-Rotation With Front ARB",
+                    {"front_arb_blades": setup.front_arb_blades + 1.0},
+                    "Stepping Front ARB +1 click calms nervous turn-in without hurting braking compliance.",
+                    by_key["corner_balance"].evidence[:2],
+                    "Slightly steadier front turn-in response.",
+                )
+            else:
+                rec = None
+            if rec:
+                recs.append(rec)
+                prio += 1
+
+    if by_key["exit_pitch"].status in ("watch", "action"):
+        if "rear_spring_n_mm" in specs and setup.rear_spring_n_mm < 190.0:
             rec = _make_rec(
-                "cure_slow_push",
+                "control_exit_squat",
                 prio,
-                "Unlock Front Grip in Slow/Medium Turns",
-                {"front_arb_blades": setup.front_arb_blades - 1.0},
-                "Softening Front ARB 1 click lets the outside front tire bite better at apex without lowering your braking ride heights.",
-                by_key["corner_balance"].evidence[:2],
-                "Shifts mid/exit balance gently toward rotation (oversteer).",
+                "Stop Rear Squat & Nose-Lift on Corner Exit",
+                {"rear_spring_n_mm": setup.rear_spring_n_mm + 15.0},
+                "Stiffening the rear springs holds the rear platform up under full throttle, keeping the front nose down cleanly.",
+                by_key["exit_pitch"].evidence,
+                "Increases rear stiffness slightly on exits—watch rear ARB/rotation balance.",
             )
             if rec:
                 recs.append(rec)
                 prio += 1
-        elif flags["mean_us"] <= -0.10 and setup.front_arb_blades < specs["front_arb_blades"].max_val:
+        elif is_nextgen and "rr_spring_n_mm" in specs and setup.rr_spring_n_mm is not None and setup.rr_spring_n_mm + 17.5 <= specs["rr_spring_n_mm"].max_val:
             rec = _make_rec(
-                "calm_over_rotation",
+                "control_exit_squat",
                 prio,
-                "Stabilize Over-Rotation With Front ARB",
-                {"front_arb_blades": setup.front_arb_blades + 1.0},
-                "Stepping Front ARB +1 click calms nervous turn-in without hurting braking compliance.",
-                by_key["corner_balance"].evidence[:2],
-                "Slightly steadier front turn-in response.",
+                "Support Right-Rear Exit Squat",
+                {"rr_spring_n_mm": setup.rr_spring_n_mm + 17.5},
+                "Stiffening Right-Rear spring +17.5 N/mm reduces rear squat under full throttle, keeping the nose sealed.",
+                by_key["exit_pitch"].evidence,
+                "Shifts exit balance slightly freer—watch RR tire heat.",
             )
             if rec:
                 recs.append(rec)
                 prio += 1
 
-    if by_key["exit_pitch"].status in ("watch", "action") and setup.rear_spring_n_mm < 190.0:
-        rec = _make_rec(
-            "control_exit_squat",
-            prio,
-            "Stop Rear Squat & Nose-Lift on Corner Exit",
-            {"rear_spring_n_mm": setup.rear_spring_n_mm + 15.0},
-            "Stiffening the rear springs holds the rear platform up under full throttle, keeping the front nose down cleanly.",
-            by_key["exit_pitch"].evidence,
-            "Increases rear stiffness slightly on exits—watch rear ARB/rotation balance.",
-        )
-        if rec:
-            recs.append(rec)
-            prio += 1
-
-    combined_full = {s.key: float(getattr(setup, s.key)) for s in adapter.parameter_specs()}
+    combined_full = {
+        s.key: float(getattr(setup, s.key))
+        for s in adapter.parameter_specs()
+        if getattr(setup, s.key) is not None
+    }
     combined_full.update(combined_overrides)
     return recs, combined_full
 
@@ -1175,19 +1243,15 @@ def _build_stint_analysis(
     tires: dict[str, Any],
     run_mode: RunMode,
 ) -> StintAnalysis:
-    """Measure lap-by-lap fuel-adjusted pace drop-off and balance drift across clean flying laps."""
+    """Measure lap-by-lap pace drop-off and balance drift across clean flying laps (raw stopwatch times)."""
     clean_laps = [l for l in all_laps_with_prof if l["is_clean"]]
     points: list[StintLapPoint] = []
-    base_fuel = clean_laps[0].get("fuel_avg_l") if clean_laps else None
 
     for idx_c, lap in enumerate(clean_laps, start=1):
         prof = lap["binned_profile"]
         dur = float(lap["duration_sec"])
         f_val = lap.get("fuel_avg_l")
-        if base_fuel is not None and f_val is not None:
-            fuel_adj = round(dur + (float(base_fuel) - float(f_val)) * 0.025, 4)
-        else:
-            fuel_adj = round(dur, 4)
+        fuel_adj = round(dur, 4)
 
         turn_mask = segment_corner_phases(prof)["turning"]
         us_arr = compute_baseline_understeer_deg(prof, priors, turn_mask)
@@ -1256,11 +1320,11 @@ def _build_stint_analysis(
     cs_drift = round(float(np.mean([p.countersteer_bins for p in late]) - np.mean([p.countersteer_bins for p in early])), 1)
 
     if pace_delta <= -0.10:
-        pace_label = f"Improving into stint ({pace_delta:+.2f}s fuel-adj)"
+        pace_label = f"Improving into stint ({pace_delta:+.2f}s)"
     elif pace_delta < 0.15:
-        pace_label = f"Holding strong pace ({pace_delta:+.2f}s fuel-adj)"
+        pace_label = f"Holding strong pace ({pace_delta:+.2f}s)"
     else:
-        pace_label = f"Fading late in stint ({pace_delta:+.2f}s fuel-adj)"
+        pace_label = f"Fading late in stint ({pace_delta:+.2f}s)"
 
     if us_drift >= 0.06:
         bal_label = f"Building push late ({us_drift:+.2f}° understeer — fronts working hardest)"
@@ -1278,12 +1342,12 @@ def _build_stint_analysis(
     else:
         if pace_delta >= 0.15:
             summary = (
-                f"Fuel-adjusted pace faded {pace_delta:+.2f}s over {n_clean} clean laps ({bal_label.lower()}). "
-                "Protect the overworked axle so lap-15 pace holds up without giving up short-run turn-in."
+                f"Stint pace faded {pace_delta:+.2f}s over {n_clean} clean laps ({bal_label.lower()}). "
+                "Protect the overworked axle so late-stint pace holds up without giving up short-run turn-in."
             )
         else:
             summary = (
-                f"Solid {n_clean}-lap run holding {pace_delta:+.2f}s fuel-adjusted pace. "
+                f"Solid {n_clean}-lap run holding {pace_delta:+.2f}s stint pace. "
                 "You have stability margin to push for extra short-run speed while watching late-stint tire heat."
             )
 
@@ -1354,13 +1418,20 @@ def _build_speed_experiments(
     ) -> bool:
         changes_list: list[dict[str, Any]] = []
         summary_bits: list[str] = []
-        full_targets = {s.key: float(getattr(setup, s.key)) for s in adapter.parameter_specs()}
+        full_targets = {
+            s.key: float(getattr(setup, s.key))
+            for s in adapter.parameter_specs()
+            if getattr(setup, s.key) is not None
+        }
 
         for k, raw_to in knob_targets.items():
             if k not in specs:
                 continue
             spec = specs[k]
-            cur_val = float(getattr(setup, k))
+            raw_cur = getattr(setup, k)
+            if raw_cur is None:
+                continue
+            cur_val = float(raw_cur)
             snapped = _step_round(raw_to, spec.step, spec.min_val, spec.max_val)
             delta = round(snapped - cur_val, 3)
             if abs(delta) < 1e-6:
@@ -1405,11 +1476,36 @@ def _build_speed_experiments(
         )
         return True
 
-    # Tier 1: Active speed leaks (respecting Q vs Race sensitivity)
+    track_info = flags.get("track_info") or {}
+    track_type = str(track_info.get("track_type") or "intermediate_oval")
+    has_braking = float(track_info.get("brake_pct", 10.0)) >= 2.0
+    front_arb_ok = setup.front_arb_attached is not False
+    rear_arb_ok = setup.rear_arb_attached is not False
+    shock_analysis = flags.get("shock_analysis")
+
+    # Tier 1: Active speed leaks (respecting Q vs Race iRacing meta!)
+    # In Qualifying, stopwatch is king—don't propose anti-bottoming fixes unless spins happened.
+    # In Race mode, only flag bottoming if it coincides with elevated countersteer, spins, or late fade.
+    race_bottoming_hurt = (
+        flags["active_cs_bins"] >= 5
+        or flags["spin_lap_count"] >= 1
+        or (stint.pace_delta_early_vs_late_sec or 0.0) >= 0.15
+    )
     for rec in base_recs:
-        # In Qualifying mode, skip mild splitter watch (>1.2 mm) so we don't make the car overly conservative
-        if run_mode == "qualifying" and rec.id == "protect_front_splitter" and flags["clean_min_split"] >= 1.2:
-            continue
+        if rec.id == "cure_banking_bottoming":
+            if run_mode == "qualifying" and flags["spin_lap_count"] == 0:
+                continue
+            if run_mode == "race" and not race_bottoming_hurt:
+                continue
+        if rec.id in (
+            "protect_front_splitter",
+            "protect_front_splitter_rf",
+            "protect_front_splitter_rh",
+        ):
+            if run_mode == "qualifying" and flags["spin_lap_count"] == 0:
+                continue
+            if run_mode == "race" and track_type == "superspeedway" and not race_bottoming_hurt:
+                continue
         for ch in rec.changes:
             used_keys.add(ch["key"])
             combined_overrides[ch["key"]] = float(ch["to_value"])
@@ -1431,14 +1527,14 @@ def _build_speed_experiments(
         )
 
     # Race-specific Tier 1: Rear tire overheating / late-stint looseness protection without killing short-run bite
-    if run_mode == "race" and "rear_arb_blades" not in used_keys:
+    if run_mode == "race" and rear_arb_ok and "rear_arb_blades" in specs and "rear_arb_blades" not in used_keys:
         rear_tire_hot = by_key["tire_balance"].status in ("action", "watch") and "rear" in by_key["tire_balance"].headline.lower()
         rear_drifting_loose = (stint.countersteer_drift_bins or 0.0) >= 2.0 or (stint.balance_drift_us_deg or 0.0) <= -0.06
         if rear_tire_hot or rear_drifting_loose:
             knobs: dict[str, float] = {}
             if setup.rear_arb_blades > specs["rear_arb_blades"].min_val:
                 knobs["rear_arb_blades"] = setup.rear_arb_blades - 1.0
-            if setup.effective_brake_bias_pct > specs["effective_brake_bias_pct"].min_val + 0.5 and by_key["rear_stability"].status != "action":
+            if has_braking and "effective_brake_bias_pct" in specs and setup.effective_brake_bias_pct > specs["effective_brake_bias_pct"].min_val + 0.5 and by_key["rear_stability"].status != "action":
                 knobs["effective_brake_bias_pct"] = setup.effective_brake_bias_pct - 0.3
             if knobs:
                 _add_experiment(
@@ -1448,10 +1544,10 @@ def _build_speed_experiments(
                     title="Protect Rear Tires Over a Long Run Without Losing Turn-In",
                     knob_targets=knobs,
                     why_faster=(
-                        "Softening Rear ARB 1 click takes slip and heat off the outside rear tire over a long stint, "
-                        "while nudging brake bias slightly rearward preserves sharp lap-2 turn-in rotation."
+                        "Softening Rear ARB 1 click takes slip and heat off the outside rear tire over a long stint"
+                        + (", while nudging brake bias slightly rearward preserves sharp lap-2 turn-in rotation." if "effective_brake_bias_pct" in knobs else ".")
                     ),
-                    boundary_warning="Stop if the car starts pushing wide on mid-corner throttle or locks rears into heavy braking.",
+                    boundary_warning="Stop if the car starts pushing wide on mid-corner throttle.",
                     proof=[
                         stint.tire_snapshot_summary,
                         f"Stint balance trend: {stint.balance_drift_label}.",
@@ -1461,146 +1557,386 @@ def _build_speed_experiments(
     # Tier 2: ALWAYS push the next speed boundary (so Tenths never stalls at 'Looks Optimized')
     max_speed_kph = float(track_metrics.get("max_speed_kph", 0.0))
     rear_is_calm = by_key["rear_stability"].status == "optimized"
-    floor_margin_ok = flags["hs_min_rr"] >= (2.8 if run_mode == "qualifying" else 4.0)
-    splitter_margin_ok = flags["clean_min_split"] >= (3.2 if run_mode == "qualifying" else 4.5)
+    floor_margin_ok = True if run_mode == "qualifying" else (flags.get("hs_min_rear", flags["hs_min_rr"]) >= 4.0)
+    splitter_margin_ok = True if run_mode == "qualifying" else (flags["clean_min_split"] >= 4.5)
+    is_nextgen = adapter.priors.discipline == "nascar_nextgen"
 
-    # Boundary Push 1 (Qualifying & High-Speed Tracks): Trim Rear Wing for free straight-line speed
-    if (
-        len(experiments) < 3
-        and "rear_wing_deg" not in used_keys
-        and rear_is_calm
-        and setup.rear_wing_deg > specs["rear_wing_deg"].min_val
-        and (run_mode == "qualifying" or max_speed_kph >= 255.0)
-    ):
-        _add_experiment(
-            exp_id="push_trim_rear_wing",
-            kind="push_boundary",
-            goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
-            title="Trim Rear Wing -1° to Hunt Straight-Line Speed",
-            knob_targets={"rear_wing_deg": setup.rear_wing_deg - 1.0},
-            why_faster=(
-                "Your rear axle is calm with zero spin risk. Taking 1° of wing off cuts aerodynamic drag on the straights "
-                "and shifts aero balance slightly forward for sharper high-speed turn-in."
-            ),
-            boundary_warning="You went too far if the tail feels nervous in fast sweepers or you start needing countersteer saves on exit.",
-            proof=[
+    if is_nextgen and track_type == "superspeedway":
+        # Dedicated 100% Full-Throttle Superspeedway Aero & Scrub Suite (no road-course rake, no brake bias!)
+        max_mph = float(track_info.get("max_speed_mph", max_speed_kph * 0.621371))
+        mean_mph = float(track_info.get("mean_speed_mph", max_mph))
+
+        # SS 1: Trim rear spoiler / decklid attitude via matched LR + RR Shock Collar Offsets
+        if len(experiments) < 3 and "lr_collar_mm" in specs and "rr_collar_mm" in specs and "lr_collar_mm" not in used_keys and "rr_collar_mm" not in used_keys:
+            r_targets, r_pred = plan_collar_clicks_for_goal(setup, "lower_rear", 1)
+            _add_experiment(
+                exp_id="ss_trim_rear_collars",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                title="Raise LR/RR Collars +1 mm to Tuck Spoiler & Cut SS Drag",
+                knob_targets=r_targets,
+                why_faster=(
+                    f"At 100% throttle ({mean_mph:.1f} mph avg / {max_mph:.1f} mph peak), straightaway mph is everything. "
+                    f"Raising LR & RR Shock Collars +1 mm drops RR static height to {r_pred['rr_rh_mm']:.1f} mm while keeping "
+                    f"Cross Weight steady ({r_pred['cross_weight_pct']:.1f}%, {r_pred['d_cross_weight_pct']:+.2f}%) to tuck the rear spoiler out of the wind."
+                ),
+                boundary_warning="Back up 1 mm if mph drops from RR/LR rub-block drag or the rear starts wagging off Turn 2/4.",
+                proof=[
+                    f"Superspeedway telemetry: {track_info.get('full_throttle_pct', 100.0):.0f}% full throttle, 0% braking ({max_mph:.1f} mph peak).",
+                    f"Predicted static outputs: RR {r_pred['rr_rh_mm']:.1f} mm, LR {r_pred['lr_rh_mm']:.1f} mm (rub-block adj), CW {r_pred['cross_weight_pct']:.1f}%.",
+                ],
+            )
+
+        # SS 2: Front attitude via LF/RF Collars — lift nose if scraping heavy, else subtle trim test
+        if len(experiments) < 3 and "lf_collar_mm" in specs and "rf_collar_mm" in specs and "lf_collar_mm" not in used_keys and "rf_collar_mm" not in used_keys:
+            heavy_nose_drag = flags.get("hs_bottom_pct", 0.0) >= 15.0 or flags["clean_min_split"] < 0.0
+            f_goal = "raise_front" if heavy_nose_drag else "lower_front"
+            f_targets, f_pred = plan_collar_clicks_for_goal(setup, f_goal, 1)
+            if heavy_nose_drag:
+                _add_experiment(
+                    exp_id="ss_raise_front_collars",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Lower LF/RF Collars -1 mm to Lift Nose & Cut Banking Scrub Drag",
+                    knob_targets=f_targets,
+                    why_faster=(
+                        f"Your front platform spent {flags['hs_bottom_pct']:.1f}% bottoming into the asphalt at {mean_mph:.1f} mph "
+                        f"(min splitter {flags['clean_min_split']:.2f} mm). Backing LF & RF collars out -1 mm raises static front to "
+                        f"LF {f_pred['lf_rh_mm']:.1f} / RF {f_pred['rf_rh_mm']:.1f} mm (CW {f_pred['cross_weight_pct']:.1f}%) to free asphalt scrub drag."
+                    ),
+                    boundary_warning="Back off if lifting the nose adds more aero drag than it frees from splitter contact.",
+                    proof=[
+                        f"High-speed bottoming {flags['hs_bottom_pct']:.1f}% | Min front height {flags['clean_min_split']:.2f} mm.",
+                        f"Predicted static outputs: LF {f_pred['lf_rh_mm']:.1f} mm, RF {f_pred['rf_rh_mm']:.1f} mm, CW {f_pred['cross_weight_pct']:.1f}%.",
+                    ],
+                )
+            else:
+                _add_experiment(
+                    exp_id="ss_lower_front_collars",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Raise LF/RF Collars +1 mm to Test Front Splitter Aero Seal",
+                    knob_targets=f_targets,
+                    why_faster=(
+                        f"With clean front clearance ({flags['clean_min_split']:.2f} mm min), stepping LF & RF collars +1 mm drops static front to "
+                        f"LF {f_pred['lf_rh_mm']:.1f} / RF {f_pred['rf_rh_mm']:.1f} mm (CW {f_pred['cross_weight_pct']:.1f}%) to test lower nose aero drag."
+                    ),
+                    boundary_warning="Stop immediately if lap time slows or peak mph drops from splitter drag.",
+                    proof=[
+                        f"Min front clearance {flags['clean_min_split']:.2f} mm at {max_mph:.1f} mph.",
+                    ],
+                )
+
+        # SS 3: Shock Guide test (aero tie-down or HS trim) from Shock Histogram
+        if len(experiments) < 3 and shock_analysis:
+            for srec in shock_analysis.get("top_recommendations", []):
+                sc_knobs = {
+                    k: float(v)
+                    for k, v in srec.get("suggested_clicks", {}).items()
+                    if k in specs and k not in used_keys
+                }
+                if sc_knobs and _add_experiment(
+                    exp_id=f"ss_shock_{srec['corner']}",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title=f"Shock Guide: Tune {srec['label']} Shocks for {shock_analysis['surface_label']}",
+                    knob_targets=sc_knobs,
+                    why_faster=str(srec["finding"]),
+                    boundary_warning="If peak mph drops or the car feels unsettled over banking seams, click back 1 step.",
+                    proof=[
+                        f"Shock histogram ({shock_analysis['surface_label']}, {shock_analysis['mean_hi_pct']:.1f}% > 1.5 in/s).",
+                    ],
+                ):
+                    break
+
+        # SS 4: Wedge / Tire-Scrub trim if Cross Weight is heavily loaded on SS
+        if (
+            len(experiments) < 3
+            and setup.cross_weight_pct is not None
+            and setup.cross_weight_pct > 54.5
+            and "lf_collar_mm" in specs
+            and "lf_collar_mm" not in used_keys
+            and "rf_collar_mm" not in used_keys
+        ):
+            w_targets, w_pred = plan_collar_clicks_for_goal(setup, "remove_wedge", 1)
+            _add_experiment(
+                exp_id="ss_wedge_scrub_trim",
+                kind="push_boundary",
+                goal_tag="Qualifying Peak",
+                title="Trim 1 Click of Cross Weight (-1 mm LF / +1 mm RF) for Free-Roll Speed",
+                knob_targets=w_targets,
+                why_faster=(
+                    f"At {setup.cross_weight_pct:.1f}% Cross Weight, easing -1 mm LF / +1 mm RF collar drops Cross Weight to "
+                    f"{w_pred['cross_weight_pct']:.1f}% while holding average front height nearly flat to reduce cornering scrub drag."
+                ),
+                boundary_warning="Put the click back if the rear loses side-bite in Turn 1/3 transition.",
+                proof=[
+                    f"Current Cross Weight {setup.cross_weight_pct:.1f}% | Mean speed {mean_mph:.1f} mph.",
+                ],
+            )
+    else:
+        # Road Course, Intermediate Oval, or Short Oval progression
+        # Boundary Push 1 (Qualifying & High-Speed Tracks): Trim Rear Wing (GT3) or Raise Rear Collars +1 mm (Next Gen)
+        if (
+            len(experiments) < 3
+            and "rear_wing_deg" in specs
+            and "rear_wing_deg" not in used_keys
+            and rear_is_calm
+            and setup.rear_wing_deg > specs["rear_wing_deg"].min_val
+            and (run_mode == "qualifying" or max_speed_kph >= 255.0)
+        ):
+            wing_proof = [
                 f"Current rear wing: {setup.rear_wing_deg:g}° (top speed {max_speed_kph:.0f} km/h).",
                 f"Rear stability has headroom: {flags['active_cs_bins']} countersteer bins, {flags['spin_lap_count']} spin laps.",
-            ],
-        )
-
-    # Boundary Push 2: Push Aero Rake / Front Platform closer to peak downforce envelope
-    if len(experiments) < 3 and floor_margin_ok and splitter_margin_ok:
-        if "front_rh_mm" not in used_keys and setup.front_rh_mm >= specs["front_rh_mm"].min_val + 1.0:
+            ]
+            if flags.get("wing_trim_aero_note"):
+                wing_proof.insert(0, str(flags["wing_trim_aero_note"]))
             _add_experiment(
-                exp_id="push_front_aero_rake",
+                exp_id="push_trim_rear_wing",
                 kind="push_boundary",
                 goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
-                title="Lower Front Ride Height to Sharpen Front Downforce",
-                knob_targets={"front_rh_mm": setup.front_rh_mm - 1.0},
+                title="Trim Rear Wing -1° to Hunt Straight-Line Speed",
+                knob_targets={"rear_wing_deg": setup.rear_wing_deg - 1.0},
                 why_faster=(
-                    "You have extra splitter clearance under braking. Dropping static front height 1 mm adds aero rake "
-                    "for stronger front bite in medium and fast turns without adding drag."
+                    "Your rear axle is calm with zero spin risk. Taking 1° of wing off cuts aerodynamic drag on the straights "
+                    "and shifts aero balance slightly forward for sharper high-speed turn-in."
+                    + (f" {flags['wing_trim_aero_note']}" if flags.get("wing_trim_aero_note") else "")
                 ),
-                boundary_warning="Stop if front splitter height dips below 2.0 mm under hard braking or entry feels overly darting.",
-                proof=[
-                    f"Min splitter clearance across clean laps: {flags['clean_min_split']:.2f} mm (headroom above 2.0 mm limit).",
-                    f"High-speed min RR clearance: +{flags['hs_min_rr']:.1f} mm.",
-                ],
+                boundary_warning="You went too far if the tail feels nervous in fast sweepers or you start needing countersteer saves on exit.",
+                proof=wing_proof,
             )
-        elif "rear_rh_mm" not in used_keys and setup.rear_rh_mm + 1.0 <= specs["rear_rh_mm"].max_val:
+        elif (
+            len(experiments) < 3
+            and is_nextgen
+            and "lr_collar_mm" in specs
+            and "rr_collar_mm" in specs
+            and "lr_collar_mm" not in used_keys
+            and "rr_collar_mm" not in used_keys
+            and rear_is_calm
+            and floor_margin_ok
+            and (run_mode == "qualifying" or max_speed_kph >= 255.0)
+        ):
+            r_targets, r_pred = plan_collar_clicks_for_goal(setup, "lower_rear", 1)
             _add_experiment(
-                exp_id="push_rear_aero_rake",
+                exp_id="push_trim_rear_rh",
                 kind="push_boundary",
                 goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
-                title="Add +1 mm Rear Rake for Stronger Mid-to-Fast Turn-In",
-                knob_targets={"rear_rh_mm": setup.rear_rh_mm + 1.0},
+                title="Raise LR/RR Collars +1 mm to Tuck Spoiler & Trim Drag",
+                knob_targets=r_targets,
                 why_faster=(
-                    "Your front ride height is already near minimum legal tech height, and your platform has clean margin. "
-                    "Raising the rear +1 mm builds aero rake to help the nose turn in faster through medium/high-speed bends."
+                    f"With clean banking clearance on RR and rub-block-adjusted LR, raising LR/RR collars +1 mm drops static RR to "
+                    f"{r_pred['rr_rh_mm']:.1f} mm (CW {r_pred['cross_weight_pct']:.1f}%) to tuck the spoiler down for extra straightaway mph."
                 ),
-                boundary_warning="Back it off if high-speed corner exits start feeling light in the rear or RR tire heat climbs.",
+                boundary_warning="Stop if LR (-0.5\" adjusted) or RR slams the banking or the rear gets loose off Turn 2/4.",
                 proof=[
-                    f"Static front/rear height: {setup.front_rh_mm:.1f}/{setup.rear_rh_mm:.1f} mm (splitter min {flags['clean_min_split']:.2f} mm).",
-                    f"Rear stability clean ({flags['active_cs_bins']} countersteer bins).",
-                ],
-            )
-
-    # Boundary Push 3: Unlock Higher Mid-Corner Apex Speed (Rotation Push)
-    if len(experiments) < 3 and rear_is_calm:
-        us_threshold = -0.02 if run_mode == "qualifying" else 0.05
-        if flags["mean_us"] >= us_threshold and "front_arb_blades" not in used_keys and setup.front_arb_blades > specs["front_arb_blades"].min_val:
-            _add_experiment(
-                exp_id="push_apex_rotation_farb",
-                kind="push_boundary",
-                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
-                title="Test -1 Click Front ARB for Faster Mid-Corner Apex Speed",
-                knob_targets={"front_arb_blades": setup.front_arb_blades - 1.0},
-                why_faster=(
-                    "Your rear is planted and your slow/medium corners still have slight understeer margin. "
-                    "Softening the Front ARB 1 click frees up outside-front grip so you can carry more speed to the apex and get back to throttle sooner."
-                ),
-                boundary_warning="You crossed the limit if the rear starts stepping out mid-corner or countersteer saves jump above 4–5 per lap.",
-                proof=[
-                    f"Slow/medium corner understeer averages {flags['mean_us']:+.2f}° with only {flags['active_cs_bins']} countersteer bins.",
-                    f"Current ARBs: Front {setup.front_arb_blades:g} / Rear {setup.rear_arb_blades:g}.",
-                ],
-            )
-        elif "effective_brake_bias_pct" not in used_keys and setup.effective_brake_bias_pct >= specs["effective_brake_bias_pct"].min_val + 0.5:
-            _add_experiment(
-                exp_id="push_trail_brake_bias",
-                kind="push_boundary",
-                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
-                title="Test -0.5% Brake Bias for Sharper Trail-Braking Entry",
-                knob_targets={"effective_brake_bias_pct": setup.effective_brake_bias_pct - 0.5},
-                why_faster=(
-                    "With zero braking snap detected, moving brake bias 0.5% rearward helps rotate the car into the apex "
-                    "under trail braking—often worth a tenth across slow/medium corners and easy to test live on your wheel."
-                ),
-                boundary_warning="Click it back forward immediately if the rear steps out on initial brake hit or ABS spikes.",
-                proof=[
-                    f"Active brake bias: {setup.effective_brake_bias_pct:.1f}%.",
-                    f"Entry/rear stability clean ({flags['active_cs_bins']} countersteer bins).",
+                    f"High-speed min RR/LR clearance: +{flags['hs_min_rr']:.1f} / {flags.get('hs_min_lr', 0.0):+.1f} mm.",
+                    f"Top speed recorded: {max_speed_kph:.0f} km/h.",
                 ],
             )
 
-    # Boundary Push 4 (Guarantee at least 1 push experiment if everything above was already at mechanical limits)
-    if not any(e.kind == "push_boundary" for e in experiments) and len(experiments) < 3:
-        if "diff_preload_nm" not in used_keys and setup.diff_preload_nm >= specs["diff_preload_nm"].min_val + 10.0:
-            _add_experiment(
-                exp_id="push_diff_coast_rotation",
-                kind="push_boundary",
-                goal_tag="Race Long-Run" if run_mode == "race" else "Qualifying Peak",
-                title="Test -10 Nm Diff Preload to Free Up Mid-Corner Coasting",
-                knob_targets={"diff_preload_nm": setup.diff_preload_nm - 10.0},
-                why_faster=(
-                    "Lowering differential preload lets the rear wheels turn more freely off-throttle through the apex, "
-                    "reducing front-tire scrub (helping Race longevity) while letting you roll higher minimum speed."
-                ),
-                boundary_warning="Put preload back up if the rear feels loose on throttle transition or spins the inside rear tire.",
-                proof=[
-                    f"Current Diff Preload: {setup.diff_preload_nm:.0f} Nm.",
-                    f"Slow/medium corner balance: {flags['mean_us']:+.2f}° understeer.",
-                ],
-            )
-        elif "rear_spring_n_mm" not in used_keys and setup.rear_spring_n_mm + 5.0 <= specs["rear_spring_n_mm"].max_val:
-            _add_experiment(
-                exp_id="push_rear_spring_response",
-                kind="push_boundary",
-                goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Race Long-Run",
-                title="Test +5 N/mm Rear Spring for Crisper Exit Platform",
-                knob_targets={"rear_spring_n_mm": setup.rear_spring_n_mm + 5.0},
-                why_faster=(
-                    "Stiffening the rear spring one step reduces squat on throttle pickup, keeping the front nose planted "
-                    "so you can commit to full throttle slightly earlier."
-                ),
-                boundary_warning="Back off 1 step if exit traction gets twitchy over bumps or RR tire heat builds late in a stint.",
-                proof=[
-                    f"Current rear spring: {setup.rear_spring_n_mm:.0f} N/mm (exit rake {flags['exit_rake']:+.1f} mm).",
-                ],
-            )
+        # Boundary Push 2: Push Aero Rake / Front Platform closer to peak downforce envelope
+        if len(experiments) < 3 and floor_margin_ok and splitter_margin_ok:
+            if (
+                is_nextgen
+                and "lf_collar_mm" in specs
+                and "rf_collar_mm" in specs
+                and "lf_collar_mm" not in used_keys
+                and "rf_collar_mm" not in used_keys
+                and setup.front_rh_mm >= adapter.priors.min_legal_static_rh_mm + 2.0
+            ):
+                f_targets, f_pred = plan_collar_clicks_for_goal(setup, "lower_front", 1)
+                _add_experiment(
+                    exp_id="push_front_aero_rake",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Raise LF/RF Collars +1 mm to Seal Front Splitter for Turn-In",
+                    knob_targets=f_targets,
+                    why_faster=(
+                        f"You have extra splitter clearance under load ({flags['clean_min_split']:.2f} mm min). Raising LF/RF collars +1 mm "
+                        f"drops static front to LF {f_pred['lf_rh_mm']:.1f} / RF {f_pred['rf_rh_mm']:.1f} mm (CW {f_pred['cross_weight_pct']:.1f}%) for stronger front bite."
+                    ),
+                    boundary_warning="Stop if front splitter height bottoms below 1.5 mm in banking compression or entry feels overly darting.",
+                    proof=[
+                        f"Min splitter clearance across clean laps: {flags['clean_min_split']:.2f} mm.",
+                        f"High-speed min RR clearance: +{flags['hs_min_rr']:.1f} mm.",
+                    ],
+                )
+            elif "front_rh_mm" in specs and "front_rh_mm" not in used_keys and setup.front_rh_mm >= specs["front_rh_mm"].min_val + 1.0:
+                _add_experiment(
+                    exp_id="push_front_aero_rake",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Lower Front Ride Height to Sharpen Front Downforce",
+                    knob_targets={"front_rh_mm": setup.front_rh_mm - 1.0},
+                    why_faster=(
+                        "You have extra splitter clearance under braking. Dropping static front height 1 mm adds aero rake "
+                        "for stronger front bite in medium and fast turns without adding drag."
+                    ),
+                    boundary_warning="Stop if front splitter height dips below 2.0 mm under hard braking or entry feels overly darting.",
+                    proof=[
+                        f"Min splitter clearance across clean laps: {flags['clean_min_split']:.2f} mm (headroom above 2.0 mm limit).",
+                        f"High-speed min RR clearance: +{flags['hs_min_rr']:.1f} mm.",
+                    ],
+                )
+            elif "rear_rh_mm" in specs and "rear_rh_mm" not in used_keys and setup.rear_rh_mm + 1.0 <= specs["rear_rh_mm"].max_val:
+                _add_experiment(
+                    exp_id="push_rear_aero_rake",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Add +1 mm Rear Rake for Stronger Mid-to-Fast Turn-In",
+                    knob_targets={"rear_rh_mm": setup.rear_rh_mm + 1.0},
+                    why_faster=(
+                        "Your front ride height is already near minimum legal tech height, and your platform has clean margin. "
+                        "Raising the rear +1 mm builds aero rake to help the nose turn in faster through medium/high-speed bends."
+                    ),
+                    boundary_warning="Back it off if high-speed corner exits start feeling light in the rear or RR tire heat climbs.",
+                    proof=[
+                        f"Static front/rear height: {setup.front_rh_mm:.1f}/{setup.rear_rh_mm:.1f} mm (splitter min {flags['clean_min_split']:.2f} mm).",
+                        f"Rear stability clean ({flags['active_cs_bins']} countersteer bins).",
+                    ],
+                )
 
-    combined_full = {s.key: float(getattr(setup, s.key)) for s in adapter.parameter_specs()}
+        # Boundary Push 3: Unlock Higher Mid-Corner Apex Speed (Rotation Push)
+        if len(experiments) < 3 and rear_is_calm:
+            us_threshold = -0.02 if run_mode == "qualifying" else 0.05
+            if (
+                is_nextgen
+                and flags["mean_us"] >= us_threshold
+                and "lf_collar_mm" in specs
+                and "rf_collar_mm" in specs
+                and "lf_collar_mm" not in used_keys
+                and "rf_collar_mm" not in used_keys
+            ):
+                w_targets, w_pred = plan_collar_clicks_for_goal(setup, "remove_wedge", 1)
+                _add_experiment(
+                    exp_id="push_wedge_rotation",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Take Wedge Out (-1 mm LF / +1 mm RF Collar) for Faster Center Rotation",
+                    knob_targets=w_targets,
+                    why_faster=(
+                        f"Your rear axle is planted with rotation headroom. Adjusting -1 mm LF / +1 mm RF collars takes Cross Weight to "
+                        f"{w_pred['cross_weight_pct']:.1f}% ({w_pred['d_cross_weight_pct']:+.2f}%) so the nose wraps the bottom cleanly."
+                    ),
+                    boundary_warning="Put the collar click back in if the rear gets loose exiting Turn 2/4 or countersteer bins jump.",
+                    proof=[
+                        f"Corner understeer averages {flags['mean_us']:+.2f}° with {flags['active_cs_bins']} countersteer bins.",
+                        f"Current Cross Weight: {setup.cross_weight_pct or 52.0:.1f}%.",
+                    ],
+                )
+            elif front_arb_ok and flags["mean_us"] >= us_threshold and "front_arb_blades" in specs and "front_arb_blades" not in used_keys and setup.front_arb_blades > specs["front_arb_blades"].min_val:
+                _add_experiment(
+                    exp_id="push_apex_rotation_farb",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Test -1 Click Front ARB for Faster Mid-Corner Apex Speed",
+                    knob_targets={"front_arb_blades": setup.front_arb_blades - 1.0},
+                    why_faster=(
+                        "Your rear is planted and your slow/medium corners still have slight understeer margin. "
+                        "Softening the Front ARB 1 click frees up outside-front grip so you can carry more speed to the apex and get back to throttle sooner."
+                    ),
+                    boundary_warning="You crossed the limit if the rear starts stepping out mid-corner or countersteer saves jump above 4–5 per lap.",
+                    proof=[
+                        f"Slow/medium corner understeer averages {flags['mean_us']:+.2f}° with only {flags['active_cs_bins']} countersteer bins.",
+                        f"Current ARBs: Front {setup.front_arb_blades:g} / Rear {setup.rear_arb_blades:g}.",
+                    ],
+                )
+            elif has_braking and "effective_brake_bias_pct" in specs and "effective_brake_bias_pct" not in used_keys and setup.effective_brake_bias_pct >= specs["effective_brake_bias_pct"].min_val + 0.5:
+                _add_experiment(
+                    exp_id="push_trail_brake_bias",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Both",
+                    title="Test -0.5% Brake Bias for Sharper Trail-Braking Entry",
+                    knob_targets={"effective_brake_bias_pct": setup.effective_brake_bias_pct - 0.5},
+                    why_faster=(
+                        "With zero braking snap detected, moving brake bias 0.5% rearward helps rotate the car into the apex "
+                        "under trail braking—often worth a tenth across slow/medium corners and easy to test live on your wheel."
+                    ),
+                    boundary_warning="Click it back forward immediately if the rear steps out on initial brake hit or ABS spikes.",
+                    proof=[
+                        f"Active brake bias: {setup.effective_brake_bias_pct:.1f}%.",
+                        f"Entry/rear stability clean ({flags['active_cs_bins']} countersteer bins).",
+                    ],
+                )
+
+        # Boundary Push 3B: Shock Histogram Guide recommendation (if room)
+        if len(experiments) < 3 and shock_analysis:
+            for srec in shock_analysis.get("top_recommendations", []):
+                sc_knobs = {
+                    k: float(v)
+                    for k, v in srec.get("suggested_clicks", {}).items()
+                    if k in specs and k not in used_keys
+                }
+                if sc_knobs and _add_experiment(
+                    exp_id=f"shock_guide_{srec['corner']}",
+                    kind="push_boundary",
+                    goal_tag="Race Long-Run" if run_mode == "race" else "Both",
+                    title=f"Shock Guide: Balance {srec['label']} ({srec['status'].replace('_', ' ').title()})",
+                    knob_targets=sc_knobs,
+                    why_faster=str(srec["finding"]),
+                    boundary_warning="Back up 1 click if bump compliance or mid-corner feel worsens.",
+                    proof=[
+                        f"60Hz Shock Histogram ({shock_analysis['surface_label']}, {shock_analysis['mean_hi_pct']:.1f}% > 1.5 in/s).",
+                    ],
+                ):
+                    break
+
+        # Boundary Push 4 (Guarantee at least 1 push experiment if everything above was already at mechanical limits)
+        if not any(e.kind == "push_boundary" for e in experiments) and len(experiments) < 3:
+            if "diff_preload_nm" in specs and "diff_preload_nm" not in used_keys and setup.diff_preload_nm >= specs["diff_preload_nm"].min_val + 10.0:
+                _add_experiment(
+                    exp_id="push_diff_coast_rotation",
+                    kind="push_boundary",
+                    goal_tag="Race Long-Run" if run_mode == "race" else "Qualifying Peak",
+                    title="Test -10 Nm Diff Preload to Free Up Mid-Corner Coasting",
+                    knob_targets={"diff_preload_nm": setup.diff_preload_nm - 10.0},
+                    why_faster=(
+                        "Lowering differential preload lets the rear wheels turn more freely off-throttle through the apex, "
+                        "reducing front-tire scrub (helping Race longevity) while letting you roll higher minimum speed."
+                    ),
+                    boundary_warning="Put preload back up if the rear feels loose on throttle transition or spins the inside rear tire.",
+                    proof=[
+                        f"Current Diff Preload: {setup.diff_preload_nm:.0f} Nm.",
+                        f"Slow/medium corner balance: {flags['mean_us']:+.2f}° understeer.",
+                    ],
+                )
+            elif "rear_spring_n_mm" in specs and "rear_spring_n_mm" not in used_keys and setup.rear_spring_n_mm + 5.0 <= specs["rear_spring_n_mm"].max_val:
+                _add_experiment(
+                    exp_id="push_rear_spring_response",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Race Long-Run",
+                    title="Test +5 N/mm Rear Spring for Crisper Exit Platform",
+                    knob_targets={"rear_spring_n_mm": setup.rear_spring_n_mm + 5.0},
+                    why_faster=(
+                        "Stiffening the rear spring one step reduces squat on throttle pickup, keeping the front nose planted "
+                        "so you can commit to full throttle slightly earlier."
+                    ),
+                    boundary_warning="Back off 1 step if exit traction gets twitchy over bumps or RR tire heat builds late in a stint.",
+                    proof=[
+                        f"Current rear spring: {setup.rear_spring_n_mm:.0f} N/mm (exit rake {flags['exit_rake']:+.1f} mm).",
+                    ],
+                )
+            elif "rr_spring_n_mm" in specs and "rr_spring_n_mm" not in used_keys and setup.rr_spring_n_mm is not None and setup.rr_spring_n_mm + 17.5 <= specs["rr_spring_n_mm"].max_val:
+                _add_experiment(
+                    exp_id="push_rr_spring_response",
+                    kind="push_boundary",
+                    goal_tag="Qualifying Peak" if run_mode == "qualifying" else "Race Long-Run",
+                    title="Test +17.5 N/mm Right-Rear Spring for Crisper Exit Rotation",
+                    knob_targets={"rr_spring_n_mm": setup.rr_spring_n_mm + 17.5},
+                    why_faster=(
+                        "Stiffening the Right-Rear spring one step reduces exit squat on throttle and frees up exit rotation slightly."
+                    ),
+                    boundary_warning="Back off 1 step if the RR starts getting loose off Turn 2/4 or builds extra rear heat late in the run.",
+                    proof=[
+                        f"Current RR spring: {setup.rr_spring_n_mm:.0f} N/mm.",
+                    ],
+                )
+
+    combined_full = {
+        s.key: float(getattr(setup, s.key))
+        for s in adapter.parameter_specs()
+        if getattr(setup, s.key) is not None
+    }
     combined_full.update(combined_overrides)
     return experiments, combined_full
 
@@ -1792,11 +2128,9 @@ def _build_corner_diagnostics_and_debrief(
 
         lap_dt = round(float(selected_lap["duration_sec"]) - float(comp_lap["duration_sec"]), 3)
         fuel_d = None
-        fuel_adj_dt = None
+        fuel_adj_dt = round(lap_dt, 3)
         if selected_lap.get("fuel_avg_l") is not None and comp_lap.get("fuel_avg_l") is not None:
             fuel_d = round(float(selected_lap["fuel_avg_l"]) - float(comp_lap["fuel_avg_l"]), 2)
-            # Negative fuel_d means active lap is lighter -> remove ~0.025s/L advantage
-            fuel_adj_dt = round(lap_dt - fuel_d * 0.025, 3)
 
         temp_d = None
         if session.get("track_temp_c") is not None and chosen_comp.get("track_temp_c") is not None:
@@ -1899,19 +2233,19 @@ def _build_transfer_memory(
     if mults:
         if "bump_stop_scale" in mults:
             learned_lessons.append(
-                f"Bump-stop stiffness calibrated at {float(mults['bump_stop_scale']):.2f}× for {car_name} — transfers to every circuit."
+                f"Bump-stop stiffness calibrated at {float(mults['bump_stop_scale']):.2f}× for {car_name} from your logged runs."
             )
         if "pitch_scale" in mults:
             learned_lessons.append(
-                f"Braking & throttle pitch compliance calibrated at {float(mults['pitch_scale']):.2f}× — directly predicts splitter & squat changes anywhere."
+                f"Braking & throttle pitch compliance calibrated at {float(mults['pitch_scale']):.2f}× for {car_name}."
             )
         if "aero_df_scale" in mults:
             learned_lessons.append(
-                f"Aero compression scale learned at {float(mults['aero_df_scale']):.2f}× (valid across {global_cal.get('sample_pair_count', 0)} A/B pairs)."
+                f"Aero compression scale learned at {float(mults['aero_df_scale']):.2f}× across {global_cal.get('sample_pair_count', 0)} A/B pair(s)."
             )
     else:
         learned_lessons.append(
-            f"Run RSI Calibration once you have 2+ clean {car_name} sessions so chassis response scales transfer automatically to future tracks."
+            f"No learned RSI multipliers for {car_name} yet — Tenths learns them automatically once 2+ runs include a setup change."
         )
 
     saved_matches: list[TrackMatchItem] = []
@@ -1919,13 +2253,13 @@ def _build_transfer_memory(
         sim_pct = _compute_fingerprint_similarity(metrics, tp["fingerprint"])
         same_arch = tp["track_archetype"] == archetype
         transfers = [
-            "Core pitch/bump-stop compliance behavior and Car-Global RSI weights.",
-            f"Baseline {tp['best_setup'].get('front_spring_n_mm', '—')}/{tp['best_setup'].get('rear_spring_n_mm', '—')} N/mm spring relationship.",
+            f"Measured fingerprint similarity: {sim_pct:.0f}% vs active circuit.",
+            f"Proven best setup used {tp['best_setup'].get('front_spring_n_mm', '—')}/{tp['best_setup'].get('rear_spring_n_mm', '—')} N/mm springs.",
         ]
         re_tune = (
-            ["Fine-tune brake bias & 1-click ARB balance for track-specific corners and temperatures."]
+            ["Same track style based on your recorded telemetry; verify tire temps & platform margin first."]
             if same_arch
-            else ["Track style differs significantly—re-balance wing angle, ride-height support, and ARBs for the new corner speed mix."]
+            else ["Different speed/braking demand vs active circuit based on your recorded telemetry."]
         )
         saved_matches.append(
             TrackMatchItem(
@@ -1942,22 +2276,7 @@ def _build_transfer_memory(
         )
     saved_matches.sort(key=lambda m: (-m.similarity_pct, m.track_display_name))
 
-    target_id = selected_target_archetype or "high_speed_oval"
-    valid_ids = {t["id"] for t in _TARGET_ARCHETYPES}
-    if target_id not in valid_ids:
-        target_id = "high_speed_oval"
-
-    archetype_options = [
-        TargetArchetypeOption(
-            id=t["id"],
-            label=t["label"],
-            description=t["description"],
-            similarity_to_current_pct=_compute_fingerprint_similarity(metrics, t["reference_metrics"]),
-            transfers_directly=list(t["transfers_directly"]),
-            re_tune_on_arrival=list(t["re_tune_on_arrival"]),
-        )
-        for t in _TARGET_ARCHETYPES
-    ]
+    target_id = selected_target_archetype or "learned_real_tracks"
 
     return TrackTransferMemory(
         car_path=car_path,
@@ -1968,7 +2287,7 @@ def _build_transfer_memory(
         observed_bounds=get_observed_setup_bounds(car_path, db_path=db_path),
         saved_track_matches=saved_matches,
         selected_target_archetype=target_id,
-        target_archetype_options=archetype_options,
+        target_archetype_options=[],
     )
 
 
@@ -2047,6 +2366,16 @@ def build_engineer_report(
         profile=active_profile,
         spin_laps=spin_laps,
     )
+    track_info = classify_track_type(active_profile, track_length_km=session.get("track_length_km"))
+    shock_hist = compute_lap_shock_histograms_from_profile(active_profile)
+    shock_analysis = analyze_shocks_with_guide(
+        shock_hist,
+        active_setup,
+        track_type=str(track_info["track_type"]),
+        run_mode=run_mode,
+    )
+    diag_flags["track_info"] = track_info
+    diag_flags["shock_analysis"] = shock_analysis
 
     stint_analysis = _build_stint_analysis(
         all_laps_with_prof=all_laps_with_prof,
@@ -2054,6 +2383,38 @@ def build_engineer_report(
         tires=diag_flags["tires"],
         run_mode=run_mode,
     )
+
+    session_weather: WeatherInput = extract_weather_from_session(session)
+    aero_telemetry = estimate_measured_aero_from_lap(
+        profile=active_profile,
+        setup=active_setup,
+        priors=adapter.priors,
+        weather=session_weather,
+        has_physics_profile=has_profile,
+    )
+
+    # Pre-compute quantified -1° wing straight-vs-corner aero trade-off for Find Speed coaching
+    if has_profile and adapter.priors.has_adjustable_wing and active_setup.rear_wing_deg > 0.0:
+        wing_test_setup = apply_setup_changes(
+            active_setup, adapter, target_values={"rear_wing_deg": active_setup.rear_wing_deg - 1.0}
+        )
+        wing_aero = simulate_aero_forces_and_speed(
+            profile=active_profile,
+            base_setup=active_setup,
+            target_setup=wing_test_setup,
+            priors=adapter.priors,
+            multipliers=CalibrationMultipliers.from_dict_clamped(calibration.get("multipliers")),
+            base_weather=session_weather,
+            sim_weather=session_weather,
+            hs_d_rake_mm=0.0,
+            bottoming_pct_sim=0.0,
+            splitter_stall_pct_sim=0.0,
+        )
+        diag_flags["wing_trim_aero_note"] = (
+            f"Physics est.: {wing_aero['delta_top_speed_kph']:+.1f} km/h top speed "
+            f"(straights {wing_aero['est_straight_dt_sec']:+.2f}s vs fast corners {wing_aero['est_corner_dt_sec']:+.2f}s → "
+            f"net {wing_aero['est_net_aero_dt_sec']:+.2f}s; drag {wing_aero['delta_drag_pct']:+.1f}%)."
+        )
 
     transfer_memory = _build_transfer_memory(
         session=session,
@@ -2104,6 +2465,18 @@ def build_engineer_report(
     else:
         headline_verdict = f"{mode_label}: strong baseline — test fine feel adjustments in Test Setup."
 
+    watch_alerts: list[dict[str, Any]] = []
+    try:
+        from app.services.ibt_inspector import evaluate_watch_metrics_for_lap
+
+        evaluated = evaluate_watch_metrics_for_lap(
+            session_id=session_id,
+            lap_number=int(selected_lap["lap_number"]),
+        )
+        watch_alerts = [w for w in evaluated if w.get("alert_triggered")]
+    except Exception:
+        watch_alerts = []
+
     selected_summary = {k: v for k, v in selected_lap.items() if k != "binned_profile"}
     return EngineerReportResponse(
         run_mode=run_mode,
@@ -2126,6 +2499,7 @@ def build_engineer_report(
         spin_incident_laps=spin_laps,
         headline_verdict=headline_verdict,
         calibration=calibration,
+        aero_telemetry=aero_telemetry,
         stint_analysis=stint_analysis,
         experiments=experiments,
         health_checks=health_checks,
@@ -2135,4 +2509,5 @@ def build_engineer_report(
         available_compare_sessions=avail_compare,
         corners=corner_diags,
         transfer_memory=transfer_memory,
+        watch_metric_alerts=watch_alerts,
     )

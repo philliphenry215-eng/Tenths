@@ -171,6 +171,8 @@ def simulate_aero_platform(
     multipliers: CalibrationMultipliers,
     lltd_base: float,
     lltd_target: float,
+    air_density_kg_m3: float = _AIR_DENSITY_KG_M3,
+    headwind_mps: np.ndarray | None = None,
 ) -> AeroPlatformResult:
     """Predict dynamic corner ride heights, splitter clearance, rake, and aero balance deltas."""
     dist_pct = _arr(profile, "lap_dist_pct")
@@ -184,22 +186,41 @@ def simulate_aero_platform(
     rr_base = _arr(profile, "rr_rh_mm")
     cfsr_base = _arr(profile, "cfsr_rh_mm") if "cfsr_rh_mm" in profile else 0.5 * (lf_base + rf_base)
 
-    # Wheel rates (N/mm at tire contact patch)
-    k_w_f_base = base_setup.front_spring_n_mm * (priors.front_motion_ratio ** 2)
-    k_w_f_targ = target_setup.front_spring_n_mm * (priors.front_motion_ratio ** 2)
-    k_w_r_base = base_setup.rear_spring_n_mm * (priors.rear_motion_ratio ** 2)
-    k_w_r_targ = target_setup.rear_spring_n_mm * (priors.rear_motion_ratio ** 2)
+    # Wheel rates (N/mm at tire contact patch — supports asymmetric corner springs & coil-only cars)
+    lf_sp_b = base_setup.lf_spring_n_mm if base_setup.lf_spring_n_mm is not None else base_setup.front_spring_n_mm
+    rf_sp_b = base_setup.rf_spring_n_mm if base_setup.rf_spring_n_mm is not None else base_setup.front_spring_n_mm
+    lr_sp_b = base_setup.lr_spring_n_mm if base_setup.lr_spring_n_mm is not None else base_setup.rear_spring_n_mm
+    rr_sp_b = base_setup.rr_spring_n_mm if base_setup.rr_spring_n_mm is not None else base_setup.rear_spring_n_mm
 
-    gap_w_f_base = base_setup.front_bump_gap_mm / priors.front_motion_ratio
-    gap_w_f_targ = target_setup.front_bump_gap_mm / priors.front_motion_ratio
-    gap_w_r_base = base_setup.rear_bump_gap_mm / priors.rear_motion_ratio
-    gap_w_r_targ = target_setup.rear_bump_gap_mm / priors.rear_motion_ratio
+    lf_sp_t = target_setup.lf_spring_n_mm if target_setup.lf_spring_n_mm is not None else target_setup.front_spring_n_mm
+    rf_sp_t = target_setup.rf_spring_n_mm if target_setup.rf_spring_n_mm is not None else target_setup.front_spring_n_mm
+    lr_sp_t = target_setup.lr_spring_n_mm if target_setup.lr_spring_n_mm is not None else target_setup.rear_spring_n_mm
+    rr_sp_t = target_setup.rr_spring_n_mm if target_setup.rr_spring_n_mm is not None else target_setup.rear_spring_n_mm
 
-    k_bump_f = priors.front_bump_stiffness_n_mm * (priors.front_motion_ratio ** 2) * multipliers.bump_stop_scale
-    k_bump_r = priors.rear_bump_stiffness_n_mm * (priors.rear_motion_ratio ** 2) * multipliers.bump_stop_scale
+    k_w_lf_base = lf_sp_b * (priors.front_motion_ratio ** 2)
+    k_w_rf_base = rf_sp_b * (priors.front_motion_ratio ** 2)
+    k_w_lr_base = lr_sp_b * (priors.rear_motion_ratio ** 2)
+    k_w_rr_base = rr_sp_b * (priors.rear_motion_ratio ** 2)
 
-    # Dynamic pressure & setup deltas
-    q_dyn = 0.5 * _AIR_DENSITY_KG_M3 * (speed ** 2)
+    k_w_lf_targ = lf_sp_t * (priors.front_motion_ratio ** 2)
+    k_w_rf_targ = rf_sp_t * (priors.front_motion_ratio ** 2)
+    k_w_lr_targ = lr_sp_t * (priors.rear_motion_ratio ** 2)
+    k_w_rr_targ = rr_sp_t * (priors.rear_motion_ratio ** 2)
+
+    if priors.has_bump_rubber_gap:
+        gap_w_f_base = base_setup.front_bump_gap_mm / priors.front_motion_ratio
+        gap_w_f_targ = target_setup.front_bump_gap_mm / priors.front_motion_ratio
+        gap_w_r_base = base_setup.rear_bump_gap_mm / priors.rear_motion_ratio
+        gap_w_r_targ = target_setup.rear_bump_gap_mm / priors.rear_motion_ratio
+        k_bump_f = priors.front_bump_stiffness_n_mm * (priors.front_motion_ratio ** 2) * multipliers.bump_stop_scale
+        k_bump_r = priors.rear_bump_stiffness_n_mm * (priors.rear_motion_ratio ** 2) * multipliers.bump_stop_scale
+    else:
+        gap_w_f_base = gap_w_f_targ = gap_w_r_base = gap_w_r_targ = 9999.0
+        k_bump_f = k_bump_r = 0.0
+
+    # Dynamic pressure & setup deltas (using actual session air density + headwind/tailwind airspeed)
+    v_air = np.maximum(0.0, speed + headwind_mps) if headwind_mps is not None and headwind_mps.size == speed.size else speed
+    q_dyn = 0.5 * float(air_density_kg_m3) * (v_air ** 2)
     d_wing = target_setup.rear_wing_deg - base_setup.rear_wing_deg
     d_static_rake = target_setup.static_rake_mm - base_setup.static_rake_mm
     d_lltd = lltd_target - lltd_base
@@ -226,10 +247,10 @@ def simulate_aero_platform(
     pitch_weight = np.where(np.abs(a_x) > 1.5, multipliers.pitch_scale, 1.0)
 
     corner_specs = {
-        "lf": (lf_base, base_setup.lf_rh_mm, target_setup.lf_rh_mm, k_w_f_base, k_w_f_targ, gap_w_f_base, gap_w_f_targ, k_bump_f),
-        "rf": (rf_base, base_setup.rf_rh_mm, target_setup.rf_rh_mm, k_w_f_base, k_w_f_targ, gap_w_f_base, gap_w_f_targ, k_bump_f),
-        "lr": (lr_base, base_setup.lr_rh_mm, target_setup.lr_rh_mm, k_w_r_base, k_w_r_targ, gap_w_r_base, gap_w_r_targ, k_bump_r),
-        "rr": (rr_base, base_setup.rr_rh_mm, target_setup.rr_rh_mm, k_w_r_base, k_w_r_targ, gap_w_r_base, gap_w_r_targ, k_bump_r),
+        "lf": (lf_base, base_setup.lf_rh_mm, target_setup.lf_rh_mm, k_w_lf_base, k_w_lf_targ, gap_w_f_base, gap_w_f_targ, k_bump_f),
+        "rf": (rf_base, base_setup.rf_rh_mm, target_setup.rf_rh_mm, k_w_rf_base, k_w_rf_targ, gap_w_f_base, gap_w_f_targ, k_bump_f),
+        "lr": (lr_base, base_setup.lr_rh_mm, target_setup.lr_rh_mm, k_w_lr_base, k_w_lr_targ, gap_w_r_base, gap_w_r_targ, k_bump_r),
+        "rr": (rr_base, base_setup.rr_rh_mm, target_setup.rr_rh_mm, k_w_rr_base, k_w_rr_targ, gap_w_r_base, gap_w_r_targ, k_bump_r),
     }
 
     sim_corners: dict[str, np.ndarray] = {}

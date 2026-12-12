@@ -7,37 +7,93 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from app.cars import CanonicalGT3Setup, get_car_adapter, has_dedicated_adapter, list_car_adapters
 from app.db import (
+    create_ibt_layout,
+    create_ibt_math_channel,
+    delete_active_ibt_layout,
+    delete_car_tech_rules,
+    delete_doe_study,
+    delete_ibt_layout,
+    delete_ibt_math_channel,
     get_active_calibration,
+    get_active_ibt_layout,
+    get_car_tech_rules,
     get_lap_with_profile,
     get_observed_setup_bounds,
     get_session,
     get_session_laps,
+    get_user_settings,
     list_calibration_profiles,
+    list_doe_studies,
+    list_ibt_layouts,
     list_prediction_audits,
     list_sessions,
+    list_sessions_with_raw_setup,
+    save_active_ibt_layout,
+    save_user_settings,
+    update_ibt_layout,
+    update_ibt_math_channel,
+    update_session_metadata,
+    upsert_builtin_math_pref,
+    upsert_car_tech_rules,
+    upsert_engineer_stint_prefs,
     upsert_session_with_laps,
 )
 from app.parser import extract_and_filter_laps, read_ibt
 from app.physics import (
     CalibrationPairSpec,
+    CrewBriefRequest,
+    DoeAnalyzeRequest,
+    DoeMatrixRequest,
+    EngineeringSimulateRequest,
+    JarvisAskRequest,
+    WeatherOverride,
+    analyze_doe_track,
+    answer_jarvis_question,
     apply_setup_changes,
+    build_ab_engineering_debrief,
+    build_crew_chief_brief,
     build_engineer_report,
+    build_lean_engineer_brief,
+    extract_weather_from_session,
+    fit_static_output_model,
+    generate_doe_matrix,
+    get_car_twin_summary,
+    get_crew_context,
+    mark_doe_row_failed_tech,
+    match_study_runs_to_sessions,
+    simulate_car_twin_setup,
+    synthesize_hybrid_engineering_plans,
     refresh_track_profile_for_session,
     run_rsi_calibration,
     run_simulation,
 )
 from app.services import (
+    auto_calibrate_if_needed,
+    build_car_spatial_setup,
+    build_multi_lap_shock_histograms,
+    evaluate_watch_metrics_for_lap,
     get_ibt_lap_channels,
     get_ibt_lap_overlay,
+    get_ibt_multi_lap_overlay,
     get_ibt_overview,
+    get_math_catalog_for_scope,
+    get_session_lap_summaries,
+    ingest_ibt_file,
+    preview_ibt_math_formula,
     refresh_stale_sessions_timing,
+    sync_telemetry_library,
+)
+from app.services.math_engine import (
+    BUILTIN_MATH_BY_KEY,
+    MathFormulaError,
+    validate_and_extract_dependencies,
 )
 
 router = APIRouter(prefix="/api", tags=["tenths"])
@@ -58,6 +114,7 @@ class SimulateRequest(BaseModel):
     target_values: dict[str, float] | None = None
     click_deltas: dict[str, float] | None = None
     use_calibration: bool = True
+    weather_override: WeatherOverride | None = None
 
 
 class CalibrateRequest(BaseModel):
@@ -69,67 +126,134 @@ class CalibrateRequest(BaseModel):
     ridge_lambda: float = 0.35
 
 
+class UpdateSettingsRequest(BaseModel):
+    """Request body for persisting Tenths user preferences."""
+
+    units: Literal["metric", "standard"] | None = None
+    theme: Literal["S4SGoldBlue", "StealthDark", "S4SGoldBlueLight"] | None = None
+    font_scale: float | None = None
+    high_contrast: bool | None = None
+    default_tab: Literal["speed", "setup", "reader", "doe"] | None = None
+    show_experimental_tabs: bool | None = None
+
+    @field_validator("font_scale")
+    @classmethod
+    def _validate_font_scale(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        rounded = round(float(value), 2)
+        if rounded not in {0.9, 1.0, 1.15, 1.3, 1.45}:
+            raise ValueError("font_scale must be one of 0.9, 1.0, 1.15, 1.3, 1.45")
+        return rounded
+
+
+class LayoutPanelPayload(BaseModel):
+    """One chart strip inside a saved or active IBT channel layout."""
+
+    id: str | None = None
+    title: str | None = None
+    channels: list[str]
+
+
+class CreateIbtLayoutRequest(BaseModel):
+    """Request body for saving a new named IBT channel layout."""
+
+    name: str = ""
+    scope_type: Literal["default", "car_group", "car"] = "default"
+    scope_value: str | None = ""
+    panels: list[LayoutPanelPayload]
+    is_default_for_scope: bool = False
+    active_mode: Literal["channels", "overlay"] | None = None
+
+
+class UpdateIbtLayoutRequest(BaseModel):
+    """Request body for updating an existing named IBT channel layout."""
+
+    name: str | None = None
+    scope_type: Literal["default", "car_group", "car"] | None = None
+    scope_value: str | None = None
+    panels: list[LayoutPanelPayload] | None = None
+    is_default_for_scope: bool | None = None
+
+
+class SaveActiveIbtLayoutRequest(BaseModel):
+    """Request body for persisting the sticky working layout for a mode & scope."""
+
+    mode: Literal["channels", "overlay"]
+    scope_type: Literal["default", "car_group", "car"] = "default"
+    scope_value: str | None = ""
+    layout_id: int | None = None
+    panels: list[LayoutPanelPayload]
+
+
+class CreateIbtMathRequest(BaseModel):
+    """Request body for creating a custom telemetry math channel."""
+
+    name: str
+    formula: str
+    unit: str = ""
+    description: str = ""
+    scope_type: Literal["default", "car_group", "car"] = "default"
+    scope_value: str | None = ""
+    watch_enabled: bool = False
+    alert_op: Literal["lt", "gt"] | None = None
+    alert_threshold: float | None = None
+    alert_label: str | None = None
+
+
+class UpdateIbtMathRequest(BaseModel):
+    """Request body for updating a custom telemetry math channel."""
+
+    name: str | None = None
+    formula: str | None = None
+    unit: str | None = None
+    description: str | None = None
+    scope_type: Literal["default", "car_group", "car"] | None = None
+    scope_value: str | None = None
+    watch_enabled: bool | None = None
+    alert_op: Literal["lt", "gt"] | None = None
+    alert_threshold: float | None = None
+    alert_label: str | None = None
+    clear_alert: bool = False
+
+
+class UpdateBuiltinMathPrefRequest(BaseModel):
+    """Request body for updating watch/alert settings on a built-in Math_* channel."""
+
+    watch_enabled: bool
+    alert_op: Literal["lt", "gt"] | None = None
+    alert_threshold: float | None = None
+    alert_label: str | None = None
+
+
+class PreviewMathFormulaRequest(BaseModel):
+    """Request body for live formula validation & preview against a lap."""
+
+    lap_number: int | None = None
+    formula: str
+    unit: str = ""
+
+
 def _ingest_ibt_file(
     file_path: Path,
     force_reimport: bool = False,
     display_file_name: str | None = None,
 ) -> dict[str, Any]:
     try:
-        ibt = read_ibt(file_path)
+        res = ingest_ibt_file(
+            file_path,
+            force_reimport=force_reimport,
+            display_file_name=display_file_name,
+            require_complete_lap=False,
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    car_path = str(ibt.player_car_info.get("CarPath") or "").strip()
-    car_id_raw = ibt.player_car_info.get("CarID")
-    car_id = int(car_id_raw) if car_id_raw is not None else None
-    has_profile = has_dedicated_adapter(car_path=car_path, car_id=car_id)
-    adapter = get_car_adapter(car_path=car_path, car_id=car_id)
-
-    initial_setup = adapter.extract_setup(ibt.car_setup, ibt.driver_info)
-    laps = extract_and_filter_laps(ibt, setup=initial_setup, priors=adapter.priors)
-
-    clean_laps = [lap for lap in laps if lap.summary.is_clean]
-    rep_lap = min(clean_laps, key=lambda x: x.summary.duration_sec) if clean_laps else (laps[0] if laps else None)
-    live_bias = rep_lap.summary.live_brake_bias_pct if rep_lap else None
-
-    final_setup = adapter.extract_setup(
-        ibt.car_setup,
-        ibt.driver_info,
-        live_brake_bias_pct=live_bias,
-    )
-    if car_path:
-        final_setup.car_path = car_path.lower()
-    if ibt.player_car_info.get("CarScreenName"):
-        final_setup.car_name = str(ibt.player_car_info["CarScreenName"])
-
-    session_id, already_existed = upsert_session_with_laps(
-        ibt=ibt,
-        setup=final_setup,
-        laps=laps,
-        force_reimport=force_reimport,
-        display_file_name=display_file_name,
-        car_path_override=car_path.lower() if car_path else None,
-        has_physics_profile=has_profile,
-    )
-    refresh_track_profile_for_session(session_id)
-    session = get_session(session_id)
-    assert session is not None
-    return {
-        "session_id": session_id,
-        "already_existed": already_existed,
-        "file_name": session["file_name"],
-        "car_path": session["car_path"],
-        "car_name": session["car_name"],
-        "has_physics_profile": bool(session.get("has_physics_profile", True)),
-        "track_name": session["track_name"],
-        "track_display_name": session["track_display_name"],
-        "clean_lap_count": session["clean_lap_count"],
-        "total_lap_count": session["total_lap_count"],
-        "best_clean_lap_number": session["best_clean_lap_number"],
-        "best_clean_lap_time_sec": session["best_clean_lap_time_sec"],
-    }
+    auto_calibrate_if_needed(str(res["car_path"]), track_name=str(res["track_name"]))
+    res.pop("skipped", None)
+    return res
 
 
 def _select_lap(
@@ -289,6 +413,21 @@ def health_check() -> dict[str, str]:
     return {"status": "ok", "phase": "phase_4"}
 
 
+@router.get("/settings")
+def read_user_settings() -> dict[str, Any]:
+    """Return permanently saved user preferences (units, theme, text scale, contrast, startup tab)."""
+    settings, has_saved = get_user_settings()
+    return {"settings": settings, "has_saved_settings": has_saved}
+
+
+@router.put("/settings")
+def update_user_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
+    """Persist user preferences into local SQLite storage."""
+    updates = req.model_dump(exclude_none=True)
+    merged = save_user_settings(updates)
+    return {"settings": merged, "has_saved_settings": True}
+
+
 def _discover_watched_telemetry_dirs(repo_root: Path) -> list[tuple[Path, str]]:
     """Return distinct existing telemetry directories to scan read-only."""
     home = Path.home()
@@ -374,6 +513,40 @@ def list_local_telemetry_files() -> dict[str, Any]:
     }
 
 
+@router.post("/library/sync")
+def sync_telemetry_library_endpoint() -> dict[str, Any]:
+    """Scan local telemetry folders, absorb any .ibt with >= 1 complete lap, and auto-run RSI."""
+    repo_root = Path(__file__).resolve().parents[3]
+    watched_dirs = _discover_watched_telemetry_dirs(repo_root)
+    return sync_telemetry_library(watched_dirs)
+
+
+@router.get("/crew/context")
+def get_crew_chief_context() -> dict[str, Any]:
+    """Return driven cars, tracks, latest weather, and past setups (without raw filenames)."""
+    return get_crew_context()
+
+
+@router.post("/crew/brief")
+def post_crew_chief_brief(req: CrewBriefRequest) -> dict[str, Any]:
+    """Think over earned history, today's weather, and driver feel prompt to propose next exploration."""
+    brief = build_crew_chief_brief(req)
+    if brief is None:
+        raise HTTPException(status_code=404, detail=f"No telemetry found for car '{req.car_path}' yet.")
+    return brief
+
+
+@router.post("/crew/ask")
+def post_crew_chief_ask(req: JarvisAskRequest) -> dict[str, Any]:
+    """Run live physics, camber/spring, shock histogram, or memory calculations for any driver question."""
+    if not (req.question or "").strip():
+        raise HTTPException(status_code=400, detail="Please enter a question or what-if setup change.")
+    ans = answer_jarvis_question(req)
+    if ans is None:
+        raise HTTPException(status_code=404, detail=f"No telemetry found for car '{req.car_path}' yet.")
+    return ans.model_dump()
+
+
 @router.get("/cars")
 def get_cars() -> dict[str, Any]:
     """List supported GT3 Car Profile Adapters."""
@@ -394,9 +567,9 @@ def get_cars() -> dict[str, Any]:
 @router.get("/cars/{car_path}")
 def get_car_detail(car_path: str) -> dict[str, Any]:
     """Return full specs, legal click limits, and Setup Coach guides for a car."""
-    adapter = get_car_adapter(car_path=car_path)
-    if adapter.car_path != car_path.lower():
+    if not has_dedicated_adapter(car_path=car_path):
         raise HTTPException(status_code=404, detail=f"Car profile not found: {car_path}")
+    adapter = get_car_adapter(car_path=car_path)
     return {
         "car_path": adapter.car_path,
         "car_id": adapter.car_id,
@@ -440,12 +613,17 @@ def get_sessions() -> dict[str, Any]:
                 "id": s["id"],
                 "file_name": s["file_name"],
                 "imported_at": s["imported_at"],
+                "recorded_at": s.get("recorded_at"),
+                "is_starred": bool(s.get("is_starred", False)),
+                "driver_note": s.get("driver_note") or "",
+                "session_context": s.get("session_context") or "solo_practice",
                 "car_path": s["car_path"],
                 "car_name": s["car_name"],
                 "has_physics_profile": bool(s.get("has_physics_profile", True)),
                 "track_name": s["track_name"],
                 "track_display_name": s["track_display_name"],
                 "track_temp_c": s["track_temp_c"],
+                "air_temp_c": s.get("air_temp_c"),
                 "setup_name": s["setup_name"],
                 "setup_modified": s["setup_modified"],
                 "best_clean_lap_number": s["best_clean_lap_number"],
@@ -624,6 +802,7 @@ def simulate_setup(req: SimulateRequest) -> dict[str, Any]:
         }
 
     observed_bounds = get_observed_setup_bounds(session["car_path"])
+    base_weather = extract_weather_from_session(session)
     result = run_simulation(
         profile=lap_with_profile["binned_profile"],
         base_setup=base_setup,
@@ -631,6 +810,8 @@ def simulate_setup(req: SimulateRequest) -> dict[str, Any]:
         adapter=adapter,
         calibration_info=cal_info,
         observed_bounds=observed_bounds,
+        base_weather=base_weather,
+        weather_override=req.weather_override,
     )
     result["session_id"] = req.session_id
     result["lap_number"] = selected["lap_number"]
@@ -707,7 +888,7 @@ def get_ibt_reader_channels(
     channels: str = Query(default="Speed,Throttle,Brake,SteeringWheelAngle", description="Comma-separated .ibt channel names"),
     points: int = Query(default=1000, ge=200, le=2000),
 ) -> dict[str, Any]:
-    """Extract arbitrary 60Hz .ibt channels for a lap on-demand (up to 8 channels)."""
+    """Extract arbitrary 60Hz .ibt channels for a lap on-demand (up to 16 channels)."""
     ch_list = [c.strip() for c in channels.split(",") if c.strip()]
     data = get_ibt_lap_channels(session_id, lap_number, ch_list, points=points)
     if data is None:
@@ -729,3 +910,548 @@ def get_ibt_reader_overlay(
     if data is None:
         raise HTTPException(status_code=404, detail="One or both laps could not be found for overlay comparison")
     return data
+
+
+class UpdateSessionMetaRequest(BaseModel):
+    """Request body for starring a run, saving a 1-line driver note, or tagging session context."""
+
+    is_starred: bool | None = None
+    driver_note: str | None = None
+    session_context: Literal["solo_practice", "qualifying", "race"] | None = None
+
+
+class MultiShockRequest(BaseModel):
+    """Request body for 1..4 lap normalized 4-corner shock velocity histograms."""
+
+    laps: list[LapSelectionRef]
+
+
+class EngineerStintPrefsRequest(BaseModel):
+    """Request body for saving car/track Qualifying vs Long-Run target lap preferences."""
+
+    car_path: str
+    track_name: str = ""
+    mode: Literal["qualifying", "long_run"] = "long_run"
+    qual_laps: int = 2
+    long_run_laps: int = 30
+
+
+class LapSelectionRef(BaseModel):
+    """Single lap reference (session + lap number) for multi-lap telemetry overlay."""
+
+    session_id: int
+    lap_number: int
+
+
+class MultiOverlayRequest(BaseModel):
+    """Request body for 1..4 lap synchronized telemetry overlay + 2D Track Map."""
+
+    laps: list[LapSelectionRef]
+    ref_index: int = 0
+    channels: list[str] = ["Speed", "Throttle", "Brake", "SteeringWheelAngle"]
+    points: int = 1200
+    x_axis_mode: Literal["distance", "time"] = "distance"
+
+
+@router.patch("/sessions/{session_id}/meta")
+def patch_session_meta(session_id: int, req: UpdateSessionMetaRequest) -> dict[str, Any]:
+    """Star/unstar a run, save a quick driver note, or tag solo_practice/qualifying/race."""
+    updated = update_session_metadata(
+        session_id=session_id,
+        is_starred=req.is_starred,
+        driver_note=req.driver_note,
+        session_context=req.session_context,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    return {
+        "session": {
+            "id": updated["id"],
+            "file_name": updated["file_name"],
+            "imported_at": updated["imported_at"],
+            "recorded_at": updated.get("recorded_at"),
+            "is_starred": bool(updated.get("is_starred", False)),
+            "driver_note": updated.get("driver_note") or "",
+            "session_context": updated.get("session_context") or "solo_practice",
+            "car_path": updated["car_path"],
+            "car_name": updated["car_name"],
+            "has_physics_profile": bool(updated.get("has_physics_profile", True)),
+            "track_name": updated["track_name"],
+            "track_display_name": updated["track_display_name"],
+            "track_temp_c": updated["track_temp_c"],
+            "air_temp_c": updated.get("air_temp_c"),
+            "setup_name": updated["setup_name"],
+            "setup_modified": updated["setup_modified"],
+            "best_clean_lap_number": updated["best_clean_lap_number"],
+            "best_clean_lap_time_sec": updated["best_clean_lap_time_sec"],
+            "clean_lap_count": updated["clean_lap_count"],
+            "total_lap_count": updated["total_lap_count"],
+        }
+    }
+
+
+@router.get("/sessions/{session_id}/laps")
+def get_session_laps_fast(session_id: int) -> dict[str, Any]:
+    """Return exact lap summaries for expanding a run in the Runs & Laps Explorer."""
+    data = get_session_lap_summaries(session_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    return data
+
+
+@router.post("/ibt/multi-overlay")
+def post_ibt_multi_overlay(req: MultiOverlayRequest) -> dict[str, Any]:
+    """Load 1..4 laps (same run or across runs) with exact Time Delta, setup diffs, and GPS Track Map."""
+    if not req.laps or len(req.laps) > 4:
+        raise HTTPException(status_code=400, detail="Select between 1 and 4 laps to plot.")
+    data = get_ibt_multi_lap_overlay(
+        laps=[{"session_id": l.session_id, "lap_number": l.lap_number} for l in req.laps],
+        channel_names=req.channels,
+        ref_index=req.ref_index,
+        points=req.points,
+        x_axis_mode=req.x_axis_mode,
+    )
+    if data is None:
+        raise HTTPException(status_code=404, detail="One or more selected laps could not be loaded.")
+    return data
+
+
+@router.get("/sessions/{session_id}/setup-blueprint")
+def get_session_setup_blueprint(
+    session_id: int,
+    compare_session_ids: str | None = Query(default=None, description="Comma-separated compare session IDs"),
+) -> dict[str, Any]:
+    """Return Car-Spatial Setup Blueprint (Front/LF/RF/Center/LR/RR/Rear) with optional multi-run diffs."""
+    comp_ids: list[int] = []
+    if compare_session_ids:
+        for tok in compare_session_ids.split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                comp_ids.append(int(tok))
+    data = build_car_spatial_setup(session_id, compare_session_ids=comp_ids)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    return data
+
+
+@router.get("/ibt/layouts")
+def list_saved_ibt_layouts(
+    car_path: str | None = Query(default=None, description="Optional CarPath filter"),
+    car_group: str | None = Query(default=None, description="Optional car group filter"),
+) -> dict[str, Any]:
+    """Return saved custom IBT channel layouts and resolved sticky active layouts."""
+    layouts = list_ibt_layouts(car_path=car_path, car_group=car_group)
+    return {
+        "layouts": layouts,
+        "active_channels": get_active_ibt_layout("channels", car_path=car_path, car_group=car_group),
+        "active_overlay": get_active_ibt_layout("overlay", car_path=car_path, car_group=car_group),
+    }
+
+
+@router.post("/ibt/layouts")
+def create_saved_ibt_layout(req: CreateIbtLayoutRequest) -> dict[str, Any]:
+    """Create a named custom IBT channel layout scoped to default, car_group, or car."""
+    try:
+        layout = create_ibt_layout(
+            name=req.name,
+            scope_type=req.scope_type,
+            scope_value=req.scope_value,
+            panels=[p.model_dump() for p in req.panels],
+            is_default_for_scope=req.is_default_for_scope,
+            active_mode=req.active_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"layout": layout}
+
+
+@router.put("/ibt/layouts/active")
+def put_active_ibt_layout(req: SaveActiveIbtLayoutRequest) -> dict[str, Any]:
+    """Persist the sticky working layout for Channel Inspector or 2-Lap Overlay."""
+    try:
+        active = save_active_ibt_layout(
+            mode=req.mode,
+            scope_type=req.scope_type,
+            scope_value=req.scope_value,
+            panels=[p.model_dump() for p in req.panels],
+            layout_id=req.layout_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"active": active}
+
+
+@router.delete("/ibt/layouts/active")
+def clear_active_ibt_layout_endpoint(
+    mode: Literal["channels", "overlay"] = Query(...),
+    scope_type: Literal["default", "car_group", "car"] = Query(...),
+    scope_value: str | None = Query(default=""),
+) -> dict[str, Any]:
+    """Remove a sticky layout override for a car/group so parent scope takes effect."""
+    try:
+        cleared = delete_active_ibt_layout(
+            mode=mode,
+            scope_type=scope_type,
+            scope_value=scope_value,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"cleared": cleared}
+
+
+@router.put("/ibt/layouts/{layout_id}")
+def update_saved_ibt_layout(layout_id: int, req: UpdateIbtLayoutRequest) -> dict[str, Any]:
+    """Update a named custom IBT channel layout."""
+    try:
+        updated = update_ibt_layout(
+            layout_id=layout_id,
+            name=req.name,
+            scope_type=req.scope_type,
+            scope_value=req.scope_value,
+            panels=[p.model_dump() for p in req.panels] if req.panels is not None else None,
+            is_default_for_scope=req.is_default_for_scope,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Layout {layout_id} not found")
+    return {"layout": updated}
+
+
+@router.delete("/ibt/layouts/{layout_id}")
+def delete_saved_ibt_layout(layout_id: int) -> dict[str, Any]:
+    """Delete a named custom IBT channel layout."""
+    deleted = delete_ibt_layout(layout_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Layout {layout_id} not found")
+    return {"deleted": True, "layout_id": layout_id}
+
+
+@router.get("/ibt/math")
+def list_ibt_math_definitions(
+    car_path: str | None = Query(default=None, description="Optional CarPath filter"),
+    car_group: str | None = Query(default=None, description="Optional car group filter"),
+) -> dict[str, Any]:
+    """Return built-in Racing Math Pack, scoped custom math channels, and formula function docs."""
+    return get_math_catalog_for_scope(car_path=car_path, car_group=car_group)
+
+
+@router.post("/ibt/math")
+def create_custom_ibt_math(req: CreateIbtMathRequest) -> dict[str, Any]:
+    """Create a validated custom math channel in SQLite."""
+    try:
+        validate_and_extract_dependencies(req.formula)
+        item = create_ibt_math_channel(
+            name=req.name,
+            formula=req.formula,
+            unit=req.unit,
+            description=req.description,
+            scope_type=req.scope_type,
+            scope_value=req.scope_value,
+            watch_enabled=req.watch_enabled,
+            alert_op=req.alert_op,
+            alert_threshold=req.alert_threshold,
+            alert_label=req.alert_label,
+        )
+    except (MathFormulaError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"math_channel": item}
+
+
+@router.put("/ibt/math/builtin/{channel_key}")
+def update_builtin_math_preferences(channel_key: str, req: UpdateBuiltinMathPrefRequest) -> dict[str, Any]:
+    """Toggle Watch Metric or alert rule for a built-in Math_* channel."""
+    if channel_key not in BUILTIN_MATH_BY_KEY:
+        raise HTTPException(status_code=404, detail=f"Unknown built-in math channel '{channel_key}'")
+    try:
+        pref = upsert_builtin_math_pref(
+            channel_key=channel_key,
+            watch_enabled=req.watch_enabled,
+            alert_op=req.alert_op,
+            alert_threshold=req.alert_threshold,
+            alert_label=req.alert_label,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"pref": pref}
+
+
+@router.put("/ibt/math/{math_id}")
+def update_custom_ibt_math(math_id: int, req: UpdateIbtMathRequest) -> dict[str, Any]:
+    """Update an existing custom math channel."""
+    try:
+        if req.formula is not None:
+            validate_and_extract_dependencies(req.formula)
+        alert_provided = req.clear_alert or (req.alert_op is not None) or (req.alert_threshold is not None)
+        updated = update_ibt_math_channel(
+            math_id=math_id,
+            name=req.name,
+            formula=req.formula,
+            unit=req.unit,
+            description=req.description,
+            scope_type=req.scope_type,
+            scope_value=req.scope_value,
+            watch_enabled=req.watch_enabled,
+            alert_op=None if req.clear_alert else req.alert_op,
+            alert_threshold=None if req.clear_alert else req.alert_threshold,
+            alert_label=None if req.clear_alert else req.alert_label,
+            alert_fields_provided=alert_provided,
+        )
+    except (MathFormulaError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Custom math channel {math_id} not found")
+    return {"math_channel": updated}
+
+
+@router.delete("/ibt/math/{math_id}")
+def delete_custom_ibt_math(math_id: int) -> dict[str, Any]:
+    """Delete a custom math channel."""
+    deleted = delete_ibt_math_channel(math_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Custom math channel {math_id} not found")
+    return {"deleted": True, "math_id": math_id}
+
+
+@router.post("/sessions/{session_id}/ibt/math/preview")
+def preview_custom_ibt_math(session_id: int, req: PreviewMathFormulaRequest) -> dict[str, Any]:
+    """Validate and preview a math formula live on a session lap."""
+    if get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    return preview_ibt_math_formula(
+        session_id=session_id,
+        lap_number=req.lap_number,
+        formula=req.formula,
+        unit=req.unit,
+    )
+
+
+@router.get("/sessions/{session_id}/ibt/watch-metrics")
+def get_session_watch_metrics(
+    session_id: int,
+    lap_number: int | None = Query(default=None, description="Lap number to evaluate"),
+) -> dict[str, Any]:
+    """Evaluate all watch-enabled math metrics with corner breakdown & alert zones."""
+    if get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    metrics = evaluate_watch_metrics_for_lap(session_id=session_id, lap_number=lap_number)
+    return {"session_id": session_id, "lap_number": lap_number, "metrics": metrics}
+
+
+@router.post("/doe/analyze")
+def post_doe_analyze(req: DoeAnalyzeRequest) -> dict[str, Any]:
+    """Fit Gaussian Process + Ridge surrogate across logged runs and formulate optimal setups."""
+    res = analyze_doe_track(req)
+    if res is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No clean sessions found for {req.car_path} @ {req.track_name}",
+        )
+    return res
+
+
+@router.post("/doe/matrix/generate")
+def post_doe_matrix_generate(req: DoeMatrixRequest) -> dict[str, Any]:
+    """Generate and persist a standard orthogonal DOE screening matrix."""
+    try:
+        study = generate_doe_matrix(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if study is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No baseline session found for {req.car_path}",
+        )
+    return {"study": study}
+
+
+@router.get("/doe/studies")
+def get_doe_studies_endpoint(
+    car_path: str | None = Query(default=None),
+    track_name: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """List saved DOE screening studies with live auto-matched .ibt run status."""
+    raw = list_doe_studies(car_path=car_path, track_name=track_name)
+    track_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    enriched: list[dict[str, Any]] = []
+    for st in raw:
+        key = (str(st["car_path"]), str(st["track_name"]))
+        if key not in track_cache:
+            track_cache[key] = list_sessions_with_raw_setup(key[0], track_name=key[1])
+        enriched.append(match_study_runs_to_sessions(st, track_cache[key]))
+    return {"studies": enriched}
+
+
+@router.delete("/doe/studies/{study_id}")
+def delete_doe_study_endpoint(study_id: int) -> dict[str, Any]:
+    """Delete a saved DOE screening study."""
+    deleted = delete_doe_study(study_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"DOE study {study_id} not found")
+    return {"deleted": True, "study_id": study_id}
+
+
+class DoeFailTechRequest(BaseModel):
+    reason: str | None = None
+
+
+@router.post("/doe/studies/{study_id}/rows/{run_number}/fail-tech")
+def post_doe_fail_tech(
+    study_id: int,
+    run_number: int,
+    req: DoeFailTechRequest | None = None,
+) -> dict[str, Any]:
+    """Flag a DOE matrix row as failed iRacing tech and generate a moderated legal replacement run."""
+    try:
+        updated = mark_doe_row_failed_tech(
+            study_id=study_id,
+            run_number=run_number,
+            reason=req.reason if req else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"DOE study {study_id} not found")
+    return {"study": updated}
+
+
+class DoeTechRulesUpsertRequest(BaseModel):
+    car_path: str
+    track_name: str = ""
+    knob_limits: dict[str, dict[str, float | None]] = {}
+    output_limits: dict[str, dict[str, float | None]] = {}
+
+
+@router.get("/doe/tech-rules")
+def get_doe_tech_rules_endpoint(
+    car_path: str = Query(...),
+    track_name: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return saved car/track tech rules plus observed static ride-height & cross-weight envelope."""
+    rules = get_car_tech_rules(car_path, track_name=track_name)
+    car_sessions = list_sessions_with_raw_setup(car_path)
+    static_model = fit_static_output_model(car_sessions) if car_sessions else {"envelope": {}}
+    return {
+        "tech_rules": rules,
+        "observed_output_envelope": static_model["envelope"],
+    }
+
+
+@router.put("/doe/tech-rules")
+def put_doe_tech_rules_endpoint(req: DoeTechRulesUpsertRequest) -> dict[str, Any]:
+    """Save editable per-car or per-track tech limits."""
+    saved = upsert_car_tech_rules(
+        car_path=req.car_path,
+        track_name=req.track_name,
+        knob_limits=req.knob_limits,
+        output_limits=req.output_limits,
+    )
+    return {"tech_rules": saved}
+
+
+@router.delete("/doe/tech-rules")
+def delete_doe_tech_rules_endpoint(
+    car_path: str = Query(...),
+    track_name: str = Query(default=""),
+) -> dict[str, Any]:
+    """Clear saved tech rules for a car default or track override."""
+    deleted = delete_car_tech_rules(car_path=car_path, track_name=track_name)
+    return {"deleted": deleted}
+
+
+@router.get("/engineering/twin-summary")
+def get_engineering_twin_summary(
+    car_path: str = Query(...),
+    track_name: str | None = Query(default=None),
+    baseline_session_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return Car-Wide 4-Corner Digital Twin history, accuracy, tracks, baseline & knob specs."""
+    try:
+        return get_car_twin_summary(
+            car_path=car_path,
+            track_name=track_name,
+            baseline_session_id=baseline_session_id,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/engineering/simulate")
+def post_engineering_simulate(req: EngineeringSimulateRequest) -> dict[str, Any]:
+    """Simulate target setup clicks across all 4 corners using Car-Wide Digital Twin + Physics."""
+    try:
+        return simulate_car_twin_setup(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/engineering/debrief")
+def get_engineering_debrief(
+    session_a_id: int = Query(...),
+    session_b_id: int = Query(...),
+) -> dict[str, Any]:
+    """Build a car-agnostic A vs B Setup Debrief comparing any two recorded runs."""
+    try:
+        return build_ab_engineering_debrief(session_a_id=session_a_id, session_b_id=session_b_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/engineering/synthesize")
+def get_engineering_synthesize(
+    car_path: str = Query(...),
+    track_name: str = Query(...),
+    objective: Literal["lap_time", "top_speed"] = Query(default="lap_time"),
+) -> dict[str, Any]:
+    """Identify winning setup pillars across runs and synthesize verified hybrid engineering blueprints."""
+    try:
+        return synthesize_hybrid_engineering_plans(
+            car_path=car_path,
+            track_name=track_name,
+            objective=objective,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/ibt/shocks")
+def post_ibt_multi_shocks(req: MultiShockRequest) -> dict[str, Any]:
+    """Return normalized 4-corner shock histograms & Guide diagnosis for up to 4 laps."""
+    if not req.laps:
+        raise HTTPException(status_code=400, detail="Select at least 1 lap to view shock histograms")
+    return build_multi_lap_shock_histograms([{"session_id": l.session_id, "lap_number": l.lap_number} for l in req.laps])
+
+
+@router.get("/engineer/brief")
+def get_lean_engineer_brief(
+    car_path: str = Query(...),
+    track_name: str = Query(...),
+    baseline_session_id: int | None = Query(default=None),
+    mode: Literal["qualifying", "long_run"] | None = Query(default=None),
+) -> dict[str, Any]:
+    """Build Option A Lean Engineer briefing (shocks, handling chain, Q/Long-Run, cross-track, DOE test plan)."""
+    brief = build_lean_engineer_brief(
+        car_path=car_path,
+        track_name=track_name,
+        baseline_session_id=baseline_session_id,
+        mode_override=mode,
+    )
+    if brief is None:
+        raise HTTPException(status_code=404, detail="No telemetry runs found for this car & track.")
+    return brief
+
+
+@router.put("/engineer/stint-prefs")
+def put_engineer_stint_prefs(req: EngineerStintPrefsRequest) -> dict[str, Any]:
+    """Persist Qualifying / Long-Run target lap preferences for a car + track."""
+    return upsert_engineer_stint_prefs(
+        car_path=req.car_path,
+        track_name=req.track_name,
+        mode=req.mode,
+        qual_laps=req.qual_laps,
+        long_run_laps=req.long_run_laps,
+    )

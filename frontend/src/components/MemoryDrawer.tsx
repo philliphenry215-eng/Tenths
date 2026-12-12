@@ -1,16 +1,16 @@
-import { BrainCircuit, Compass, X } from "lucide-react";
+import { BrainCircuit, Compass, RefreshCw, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { fetchEngineerReport } from "../api/client";
-import type { TrackTransferMemory } from "../types/api";
+import { fetchCalibrationStatus, fetchEngineerReport } from "../api/client";
+import type { CalibrationStatusResponse, TrackTransferMemory } from "../types/api";
 import {
   formatLapTime,
   formatLengthMm,
   formatSetupParam,
+  formatSetupParamByKey,
   formatSpeedKph,
   localizeUnitsText,
   type UnitSystem,
 } from "../utils/units";
-import { RsiCalibrationView } from "./RsiCalibrationView";
 
 interface MemoryDrawerProps {
   open: boolean;
@@ -19,8 +19,19 @@ interface MemoryDrawerProps {
   carPath: string;
   trackName?: string;
   units: UnitSystem;
-  onCalibrated: () => void;
+  syncing: boolean;
+  onSyncNow: () => Promise<void>;
 }
+
+const MULT_LABELS: Record<string, string> = {
+  aero_df_scale: "Aero Downforce Compression",
+  pitch_scale: "Braking & Throttle Pitch Compliance",
+  bump_stop_scale: "Bump Stop Stiffness",
+  roll_lltd_scale: "Roll / Anti-Roll Stiffness",
+  aero_balance_scale: "Wing / Rake Aero Balance Shift",
+  brake_bias_scale: "Brake Bias Entry Effect",
+  diff_preload_scale: "Diff Preload Rotation Effect",
+};
 
 function formatSnapshotPair(
   frontRaw: unknown,
@@ -48,11 +59,12 @@ export function MemoryDrawer({
   carPath,
   trackName,
   units,
-  onCalibrated,
+  syncing,
+  onSyncNow,
 }: MemoryDrawerProps) {
   const [section, setSection] = useState<"memory" | "calibration">("memory");
-  const [targetArchetype, setTargetArchetype] = useState<string>("high_speed_oval");
   const [memory, setMemory] = useState<TrackTransferMemory | null>(null);
+  const [calStatus, setCalStatus] = useState<CalibrationStatusResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
 
   useEffect(() => {
@@ -65,12 +77,17 @@ export function MemoryDrawer({
   }, [open, onClose]);
 
   useEffect(() => {
-    if (!open || sessionId == null) return;
+    if (!open) return;
     const controller = new AbortController();
     setLoading(true);
-    void fetchEngineerReport(sessionId, { targetArchetype }, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) setMemory(res.transfer_memory);
+    void Promise.all([
+      sessionId != null ? fetchEngineerReport(sessionId, undefined, controller.signal) : Promise.resolve(null),
+      fetchCalibrationStatus(carPath, trackName),
+    ])
+      .then(([engRes, calRes]) => {
+        if (controller.signal.aborted) return;
+        if (engRes) setMemory(engRes.transfer_memory);
+        setCalStatus(calRes);
       })
       .catch(() => {
         // ignore abort/transient errors inside drawer
@@ -79,13 +96,11 @@ export function MemoryDrawer({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [open, sessionId, targetArchetype]);
+  }, [open, sessionId, carPath, trackName]);
 
   if (!open) return null;
 
-  const activeArchetype = memory?.target_archetype_options.find(
-    (opt) => opt.id === (memory.selected_target_archetype || targetArchetype)
-  );
+  const activeMults = calStatus?.active.multipliers ?? {};
 
   return (
     <div className="drawer-backdrop" onClick={onClose} role="presentation">
@@ -93,21 +108,31 @@ export function MemoryDrawer({
         className="drawer-panel"
         role="dialog"
         aria-modal="true"
-        aria-label="Track Memory & Calibration"
+        aria-label="Earned Memory & Auto-RSI"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="drawer-head">
           <div>
             <h2 className="card-title" style={{ margin: 0 }}>
-              <BrainCircuit size={18} /> Memory &amp; Learning
+              <BrainCircuit size={18} /> Earned Memory &amp; Auto-RSI
             </h2>
             <p style={{ margin: "2px 0 0", fontSize: "0.8rem", color: "var(--text-muted)" }}>
-              Tenths learns quietly from your runs—check what transfers to next week&apos;s track or inspect calibration.
+              100% learned from your real runs—zero hardcoded presets. Re-syncs automatically as you drive.
             </p>
           </div>
-          <button type="button" className="btn btn-sm" onClick={onClose} aria-label="Close Memory drawer">
-            <X size={16} /> Close
-          </button>
+          <div style={{ display: "flex", gap: "0.5rem" }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={syncing}
+              onClick={() => void onSyncNow()}
+            >
+              <RefreshCw size={13} /> {syncing ? "Scanning..." : "Scan Now"}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={onClose} aria-label="Close Memory drawer">
+              <X size={16} /> Close
+            </button>
+          </div>
         </div>
 
         <div className="drawer-subtabs" role="tablist" aria-label="Memory sections">
@@ -116,35 +141,127 @@ export function MemoryDrawer({
             className={`pill-btn ${section === "memory" ? "active" : ""}`}
             onClick={() => setSection("memory")}
           >
-            <Compass size={14} /> Cross-Track Memory
+            <Compass size={14} /> Real Track History
           </button>
           <button
             type="button"
             className={`pill-btn ${section === "calibration" ? "active" : ""}`}
             onClick={() => setSection("calibration")}
           >
-            <BrainCircuit size={14} /> Physics Calibration (RSI)
+            <BrainCircuit size={14} /> Learned Physics (Auto-RSI)
           </button>
         </div>
 
         <div className="drawer-body scroller">
           {section === "calibration" ? (
-            <RsiCalibrationView
-              carPath={carPath}
-              trackName={trackName}
-              units={units}
-              onCalibrated={onCalibrated}
-            />
+            !calStatus ? (
+              <div className="card">Loading learned physics status...</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+                <div className="kpi-strip">
+                  <div className="kpi-tile">
+                    <div className="kpi-label">Active Tier ({trackName ?? "Global"})</div>
+                    <div style={{ marginTop: "0.25rem" }}>
+                      <span className={`badge ${calStatus.active.status === "uncalibrated" ? "badge-blue" : "badge-green"}`}>
+                        {localizeUnitsText(calStatus.active.badge, units)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="kpi-tile">
+                    <div className="kpi-label">Car-Global Tier</div>
+                    <div style={{ marginTop: "0.25rem" }}>
+                      <span className={`badge ${calStatus.car_global.status === "uncalibrated" ? "badge-blue" : "badge-green"}`}>
+                        {localizeUnitsText(calStatus.car_global.badge, units)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="kpi-tile">
+                    <div className="kpi-label">Auto-Audits Logged</div>
+                    <div className="kpi-value num">{calStatus.audits.length}</div>
+                    <div className="kpi-sub">Noisy fits automatically rejected</div>
+                  </div>
+                </div>
+
+                <section className="card">
+                  <div className="card-header">
+                    <h3 className="card-title">Learned Car Response Multipliers (0.4× – 2.5×)</h3>
+                  </div>
+                  {Object.entries(MULT_LABELS).map(([key, label]) => {
+                    const val = Number(activeMults[key] ?? 1.0);
+                    const pct = ((val - 0.4) / (2.5 - 0.4)) * 100;
+                    const anchorPct = ((1.0 - 0.4) / (2.5 - 0.4)) * 100;
+                    const left = Math.min(pct, anchorPct);
+                    const width = Math.max(2, Math.abs(pct - anchorPct));
+                    return (
+                      <div key={key} className="mult-row">
+                        <span>{label}</span>
+                        <div className="mult-track">
+                          <div className="mult-fill" style={{ left: `${left}%`, width: `${width}%` }} />
+                        </div>
+                        <span className="num" style={{ textAlign: "right", fontWeight: 600 }}>
+                          {val.toFixed(2)}×
+                        </span>
+                      </div>
+                    );
+                  })}
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <h3 className="card-title">Observed Garage Range (From Your Runs)</h3>
+                  </div>
+                  {Object.keys(calStatus.observed_bounds).length === 0 ? (
+                    <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--text-muted)" }}>
+                      No sessions logged for this car yet.
+                    </p>
+                  ) : (
+                    <div className="table-wrapper">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Setting</th>
+                            <th scope="col">Min Tested</th>
+                            <th scope="col">Max Tested</th>
+                            <th scope="col">Runs</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.entries(calStatus.observed_bounds).map(([key, b]) => (
+                            <tr key={key}>
+                              <th scope="row" className="mono">
+                                {key}
+                              </th>
+                              <td className="num">{formatSetupParamByKey(b.min_observed, key, units)}</td>
+                              <td className="num">{formatSetupParamByKey(b.max_observed, key, units)}</td>
+                              <td className="num">{b.session_count}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )
           ) : loading && !memory ? (
-            <div className="card">Loading track memory...</div>
+            <div className="card">Loading real track memory...</div>
           ) : !memory ? (
-            <div className="card">Load an `.ibt` session first to build Track Transfer Memory.</div>
+            <div className="card">Drive or load at least 1 complete lap so Tenths can start learning.</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
               <div className="eng-memory-pane">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.6rem" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "0.5rem",
+                    flexWrap: "wrap",
+                    marginBottom: "0.6rem",
+                  }}
+                >
                   <h3 className="eng-pane-title" style={{ margin: 0 }}>
-                    <Compass size={15} /> Current Track: {memory.current_fingerprint.track_display_name}
+                    <Compass size={15} /> Active Track: {memory.current_fingerprint.track_display_name}
                   </h3>
                   <span className="badge badge-blue">
                     {localizeUnitsText(memory.car_global_calibration.badge, units)}
@@ -161,7 +278,7 @@ export function MemoryDrawer({
                 </div>
 
                 <div className="kpi-label" style={{ marginBottom: "0.35rem" }}>
-                  What Transfers Anywhere in {memory.car_name}
+                  What Auto-RSI Learned For {memory.car_name}
                 </div>
                 <ul className="eng-proof-list">
                   {memory.learned_global_lessons.map((lesson, idx) => (
@@ -171,96 +288,48 @@ export function MemoryDrawer({
               </div>
 
               <div className="eng-memory-pane">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.6rem" }}>
-                  <h3 className="eng-pane-title" style={{ margin: 0 }}>
-                    Next Week&apos;s Track Transfer Planner
-                  </h3>
-                  <select
-                    aria-label="Target upcoming track type"
-                    className="select-pill"
-                    value={targetArchetype}
-                    onChange={(e) => setTargetArchetype(e.target.value)}
-                  >
-                    {memory.target_archetype_options.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                <div className="kpi-label" style={{ marginBottom: "0.5rem" }}>
+                  Real Tracks You&apos;ve Driven in {memory.car_name} ({memory.saved_track_matches.length})
                 </div>
-
-                {activeArchetype && (
-                  <>
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", alignItems: "center", marginBottom: "0.55rem" }}>
-                      <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-                        {localizeUnitsText(activeArchetype.description, units)}
-                      </span>
-                      <span className="badge badge-amber num">
-                        {activeArchetype.similarity_to_current_pct.toFixed(0)}% match
-                      </span>
-                    </div>
-                    <div className="eng-debrief-cols">
-                      <div className="eng-list-box eng-list-good">
-                        <div className="kpi-label">Transfers Directly</div>
-                        <ul>
-                          {activeArchetype.transfers_directly.map((t, idx) => (
-                            <li key={idx}>{localizeUnitsText(t, units)}</li>
-                          ))}
-                        </ul>
-                      </div>
-                      <div className="eng-list-box eng-list-warn">
-                        <div className="kpi-label">Re-Tune on Arrival</div>
-                        <ul>
-                          {activeArchetype.re_tune_on_arrival.map((t, idx) => (
-                            <li key={idx}>{localizeUnitsText(t, units)}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    </div>
-                  </>
+                {memory.saved_track_matches.length <= 1 && (
+                  <p style={{ margin: "0 0 0.6rem", fontSize: "0.82rem", color: "var(--text-muted)" }}>
+                    Only 1 track recorded in this car so far. As soon as you drive another track, Tenths compares real telemetry fingerprints between them automatically (no canned guesses).
+                  </p>
                 )}
-              </div>
-
-              {memory.saved_track_matches.length > 0 && (
-                <div className="eng-memory-pane">
-                  <div className="kpi-label" style={{ marginBottom: "0.5rem" }}>
-                    Saved Track Baselines ({memory.saved_track_matches.length})
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-                    {memory.saved_track_matches.map((tm) => (
-                      <div key={tm.track_name} className="eng-saved-track-row">
-                        <div>
-                          <strong>{tm.track_display_name}</strong>{" "}
-                          <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                            ({tm.track_archetype} • {tm.session_count} stint{tm.session_count === 1 ? "" : "s"})
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+                  {memory.saved_track_matches.map((tm) => (
+                    <div key={tm.track_name} className="eng-saved-track-row">
+                      <div>
+                        <strong>{tm.track_display_name}</strong>{" "}
+                        <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                          ({tm.track_archetype} • {tm.session_count} run{tm.session_count === 1 ? "" : "s"})
+                        </span>
+                        <div style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
+                          Best PB <span className="num">{formatLapTime(tm.best_lap_time_sec)}</span> • Springs{" "}
+                          <span className="num">
+                            {formatSnapshotPair(
+                              tm.best_setup_snapshot.front_spring_n_mm,
+                              tm.best_setup_snapshot.rear_spring_n_mm,
+                              "spring",
+                              units
+                            )}
+                          </span>{" "}
+                          • Bump Gap{" "}
+                          <span className="num">
+                            {formatSnapshotPair(
+                              tm.best_setup_snapshot.front_bump_gap_mm,
+                              tm.best_setup_snapshot.rear_bump_gap_mm,
+                              "bump",
+                              units
+                            )}
                           </span>
-                          <div style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
-                            Best PB <span className="num">{formatLapTime(tm.best_lap_time_sec)}</span> • Springs{" "}
-                            <span className="num">
-                              {formatSnapshotPair(
-                                tm.best_setup_snapshot.front_spring_n_mm,
-                                tm.best_setup_snapshot.rear_spring_n_mm,
-                                "spring",
-                                units
-                              )}
-                            </span>{" "}
-                            • Bump Gap{" "}
-                            <span className="num">
-                              {formatSnapshotPair(
-                                tm.best_setup_snapshot.front_bump_gap_mm,
-                                tm.best_setup_snapshot.rear_bump_gap_mm,
-                                "bump",
-                                units
-                              )}
-                            </span>
-                          </div>
                         </div>
-                        <span className="badge badge-green num">{tm.similarity_pct.toFixed(0)}% similar</span>
                       </div>
-                    ))}
-                  </div>
+                      <span className="badge badge-green num">{tm.similarity_pct.toFixed(0)}% match</span>
+                    </div>
+                  ))}
                 </div>
-              )}
+              </div>
             </div>
           )}
         </div>

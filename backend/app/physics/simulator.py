@@ -7,6 +7,13 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from app.cars.base import CanonicalGT3Setup, CarProfileAdapter
+from app.physics.aero_forces import (
+    WeatherInput,
+    WeatherOverride,
+    apply_weather_override,
+    compute_lap_wind_vectors,
+    simulate_aero_forces_and_speed,
+)
 from app.physics.aero_platform import (
     AeroPlatformResult,
     CalibrationMultipliers,
@@ -19,6 +26,7 @@ from app.physics.mechanical_balance import (
     compute_front_lltd,
     simulate_mechanical_balance,
 )
+from app.physics.nextgen_chassis import predict_collar_delta_effects
 
 
 class GarageChangeItem(BaseModel):
@@ -50,6 +58,7 @@ def apply_setup_changes(
     adapter: CarProfileAdapter,
     target_values: dict[str, float] | None = None,
     click_deltas: dict[str, float] | None = None,
+    collar_jacobian: dict[str, list[float]] | None = None,
 ) -> CanonicalGT3Setup:
     """Create a modified CanonicalGT3Setup from explicit target values and/or click deltas."""
     updated = base_setup.model_copy(deep=True)
@@ -67,23 +76,46 @@ def apply_setup_changes(
 
     if target_values:
         for key, val in target_values.items():
-            if key not in specs_by_key:
+            if key not in specs_by_key or val is None:
                 continue
             setattr(updated, key, round(float(val), 3))
 
-    # Synchronize corner ride heights & static rake when axle ride heights move
-    d_front_rh = updated.front_rh_mm - base_setup.front_rh_mm
-    d_rear_rh = updated.rear_rh_mm - base_setup.rear_rh_mm
-    if abs(d_front_rh) > 1e-6:
-        updated.lf_rh_mm = round(base_setup.lf_rh_mm + d_front_rh, 2)
-        updated.rf_rh_mm = round(base_setup.rf_rh_mm + d_front_rh, 2)
-        if updated.center_splitter_rh_mm is not None:
-            updated.center_splitter_rh_mm = round(updated.center_splitter_rh_mm + d_front_rh, 2)
-    if abs(d_rear_rh) > 1e-6:
-        updated.lr_rh_mm = round(base_setup.lr_rh_mm + d_rear_rh, 2)
-        updated.rr_rh_mm = round(base_setup.rr_rh_mm + d_rear_rh, 2)
+    collar_keys = ("lf_collar_mm", "rf_collar_mm", "lr_collar_mm", "rr_collar_mm")
+    collar_deltas = {
+        k: round(float(getattr(updated, k) or 0.0) - float(getattr(base_setup, k) or 0.0), 3)
+        for k in collar_keys
+        if getattr(updated, k) is not None and getattr(base_setup, k) is not None
+    }
+    has_collar_change = any(abs(v) > 1e-6 for v in collar_deltas.values())
+
+    if adapter.priors.discipline == "nascar_nextgen" and has_collar_change:
+        coupled = predict_collar_delta_effects(base_setup, collar_deltas, jacobian=collar_jacobian)
+        updated.lf_rh_mm = coupled["lf_rh_mm"]
+        updated.rf_rh_mm = coupled["rf_rh_mm"]
+        updated.lr_rh_mm = coupled["lr_rh_mm"]
+        updated.rr_rh_mm = coupled["rr_rh_mm"]
+        updated.front_rh_mm = coupled["front_rh_mm"]
+        updated.rear_rh_mm = coupled["rear_rh_mm"]
+        updated.center_splitter_rh_mm = coupled["front_rh_mm"]
+        updated.cross_weight_pct = coupled["cross_weight_pct"]
+    else:
+        # Synchronize corner ride heights & static rake when axle ride heights move (GT3 / direct RH mode)
+        d_front_rh = updated.front_rh_mm - base_setup.front_rh_mm
+        d_rear_rh = updated.rear_rh_mm - base_setup.rear_rh_mm
+        if abs(d_front_rh) > 1e-6:
+            updated.lf_rh_mm = round(base_setup.lf_rh_mm + d_front_rh, 2)
+            updated.rf_rh_mm = round(base_setup.rf_rh_mm + d_front_rh, 2)
+            if updated.center_splitter_rh_mm is not None:
+                updated.center_splitter_rh_mm = round(updated.center_splitter_rh_mm + d_front_rh, 2)
+        if abs(d_rear_rh) > 1e-6:
+            updated.lr_rh_mm = round(base_setup.lr_rh_mm + d_rear_rh, 2)
+            updated.rr_rh_mm = round(base_setup.rr_rh_mm + d_rear_rh, 2)
 
     updated.static_rake_mm = round(updated.rear_rh_mm - updated.front_rh_mm, 2)
+    if updated.lf_spring_n_mm is not None and updated.rf_spring_n_mm is not None:
+        updated.front_spring_n_mm = round((updated.lf_spring_n_mm + updated.rf_spring_n_mm) / 2.0, 2)
+    if updated.lr_spring_n_mm is not None and updated.rr_spring_n_mm is not None:
+        updated.rear_spring_n_mm = round((updated.lr_spring_n_mm + updated.rr_spring_n_mm) / 2.0, 2)
     return updated
 
 
@@ -149,16 +181,39 @@ def build_garage_change_sheet(
 
     reminders: list[str] = []
     min_rh = adapter.priors.min_legal_static_rh_mm
-    if target_setup.front_rh_mm < min_rh or target_setup.rear_rh_mm < min_rh:
+    is_nextgen = adapter.priors.discipline == "nascar_nextgen"
+    collar_changed = any(c.key.endswith("_collar_mm") for c in changes)
+    if is_nextgen and collar_changed:
+        cw_str = f"{target_setup.cross_weight_pct:.1f}%" if target_setup.cross_weight_pct is not None else "—"
         reminders.append(
-            f"Tech warning: GT3 static ride height below {min_rh:.1f} mm typically fails iRacing tech inspection."
+            f"Predicted static outputs after perch clicks: LF {target_setup.lf_rh_mm:.1f} mm, "
+            f"RF {target_setup.rf_rh_mm:.1f} mm, RR {target_setup.rr_rh_mm:.1f} mm | "
+            f"Cross Weight {cw_str} (confirm exact garage numbers in iRacing)."
         )
-    if (
+    if target_setup.lf_rh_mm < min_rh or target_setup.rf_rh_mm < min_rh or target_setup.rr_rh_mm < min_rh:
+        reminders.append(
+            f"Tech warning: predicted corner static ride height below {min_rh:.1f} mm may fail iRacing tech inspection."
+        )
+    spring_changed = (
         abs(target_setup.front_spring_n_mm - base_setup.front_spring_n_mm) > 1e-6
         or abs(target_setup.rear_spring_n_mm - base_setup.rear_spring_n_mm) > 1e-6
+        or (target_setup.lf_spring_n_mm != base_setup.lf_spring_n_mm)
+        or (target_setup.rf_spring_n_mm != base_setup.rf_spring_n_mm)
+        or (target_setup.lr_spring_n_mm != base_setup.lr_spring_n_mm)
+        or (target_setup.rr_spring_n_mm != base_setup.rr_spring_n_mm)
+    )
+    if spring_changed:
+        perch_name = "Shock Collar Offset" if adapter.priors.discipline == "nascar_nextgen" else "Spring Perch Offset"
+        reminders.append(
+            f"Spring rate changed: re-check {perch_name} in the iRacing garage so static ride height and cross weight stay on target."
+        )
+    if (
+        base_setup.cross_weight_pct is not None
+        and target_setup.cross_weight_pct is not None
+        and abs(target_setup.cross_weight_pct - base_setup.cross_weight_pct) > 1e-6
     ):
         reminders.append(
-            f"Spring rate changed: re-check Spring Perch Offset in the iRacing garage so static ride height stays >= {min_rh:.1f} mm."
+            "Cross Weight (Wedge) changed: adjust LR/RR or RF/LF Shock Collar Offsets symmetrically so diagonal % hits target without upsetting ride heights."
         )
     if abs(target_setup.effective_brake_bias_pct - base_setup.effective_brake_bias_pct) > 1e-6:
         reminders.append(
@@ -297,6 +352,8 @@ def run_simulation(
     adapter: CarProfileAdapter,
     calibration_info: dict[str, Any] | None = None,
     observed_bounds: dict[str, dict[str, Any]] | None = None,
+    base_weather: WeatherInput | None = None,
+    weather_override: WeatherOverride | None = None,
 ) -> dict[str, Any]:
     """Run complete Module A + Module B perturbation simulation over a 1,000-point lap profile."""
     cal_info = calibration_info or {
@@ -305,6 +362,9 @@ def run_simulation(
         "multipliers": {},
     }
     multipliers = CalibrationMultipliers.from_dict_clamped(cal_info.get("multipliers"))
+    resolved_base_weather = base_weather or WeatherInput()
+    resolved_sim_weather = apply_weather_override(resolved_base_weather, weather_override)
+    sim_headwind, _, _ = compute_lap_wind_vectors(profile, resolved_sim_weather)
 
     lltd_base = compute_front_lltd(base_setup, adapter.priors)
     lltd_target = compute_front_lltd(target_setup, adapter.priors)
@@ -317,6 +377,8 @@ def run_simulation(
         multipliers=multipliers,
         lltd_base=lltd_base,
         lltd_target=lltd_target,
+        air_density_kg_m3=resolved_sim_weather.air_density_kg_m3,
+        headwind_mps=sim_headwind,
     )
     balance = simulate_mechanical_balance(
         profile=profile,
@@ -325,6 +387,22 @@ def run_simulation(
         aero_result=aero,
         priors=adapter.priors,
         multipliers=multipliers,
+    )
+    hs_d_front = 0.5 * ((aero.hs_avg_lf_sim_mm - aero.hs_avg_lf_base_mm) + (aero.hs_avg_rf_sim_mm - aero.hs_avg_rf_base_mm))
+    hs_d_rear = 0.5 * ((aero.hs_avg_lr_sim_mm - aero.hs_avg_lr_base_mm) + (aero.hs_avg_rr_sim_mm - aero.hs_avg_rr_base_mm))
+    hs_d_rake_mm = hs_d_rear - hs_d_front
+
+    aero_forces = simulate_aero_forces_and_speed(
+        profile=profile,
+        base_setup=base_setup,
+        target_setup=target_setup,
+        priors=adapter.priors,
+        multipliers=multipliers,
+        base_weather=resolved_base_weather,
+        sim_weather=resolved_sim_weather,
+        hs_d_rake_mm=hs_d_rake_mm,
+        bottoming_pct_sim=aero.bottoming_pct_sim,
+        splitter_stall_pct_sim=aero.splitter_stall_pct_sim,
     )
     sheet = build_garage_change_sheet(base_setup, target_setup, adapter, observed_bounds=observed_bounds)
     badge = str(cal_info.get("badge") or "Physics Estimate (Uncalibrated)")
@@ -347,6 +425,7 @@ def run_simulation(
         "race_engineer_summary": summary,
         "garage_change_sheet": sheet.model_dump(),
         "corners": [c.model_dump() for c in corners],
+        "aero_forces": aero_forces,
         "aero_summary": {
             k: v
             for k, v in aero.model_dump().items()

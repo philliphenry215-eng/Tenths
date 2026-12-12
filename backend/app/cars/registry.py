@@ -6,6 +6,11 @@ from typing import Any
 
 from .base import CanonicalGT3Setup, CarProfileAdapter, parse_numeric
 from .ford_mustang_gt3 import FordMustangGT3Adapter
+from .nascar_nextgen import (
+    NascarChevyCamaroNextGenAdapter,
+    NascarFordMustangNextGenAdapter,
+    NascarToyotaCamryNextGenAdapter,
+)
 
 
 class GenericGT3FallbackAdapter(FordMustangGT3Adapter):
@@ -64,18 +69,50 @@ class GenericGT3FallbackAdapter(FordMustangGT3Adapter):
         return setup
 
 
+_chevy_nextgen = NascarChevyCamaroNextGenAdapter()
+_ford_nextgen = NascarFordMustangNextGenAdapter()
+_toyota_nextgen = NascarToyotaCamryNextGenAdapter()
+
 _ADAPTERS: list[CarProfileAdapter] = [
     FordMustangGT3Adapter(),
+    _chevy_nextgen,
+    _ford_nextgen,
+    _toyota_nextgen,
 ]
 
 _BY_PATH: dict[str, CarProfileAdapter] = {a.car_path.lower(): a for a in _ADAPTERS}
+_ALIASES: dict[str, CarProfileAdapter] = {
+    "stockcars chevycamarozl12024": _chevy_nextgen,
+    "stockcars fordmustang2024": _ford_nextgen,
+    "stockcars fordmustangdarkhorse2024": _ford_nextgen,
+    "stockcars toyotacamry2024": _toyota_nextgen,
+    "stockcars toyotacamryxse2024": _toyota_nextgen,
+}
 _BY_ID: dict[int, CarProfileAdapter] = {a.car_id: a for a in _ADAPTERS if a.car_id is not None}
 _FALLBACK = GenericGT3FallbackAdapter()
 
 
+def _resolve_nextgen_alias(car_path: str | None) -> CarProfileAdapter | None:
+    if not car_path:
+        return None
+    low = car_path.strip().lower()
+    if low in _BY_PATH:
+        return _BY_PATH[low]
+    if low in _ALIASES:
+        return _ALIASES[low]
+    # Match Cup Next Gen naming patterns (stockcars <make>...2022..2029) without matching Gen6 (stockcars2), Xfinity, or Trucks
+    if low.startswith("stockcars ") and any(yr in low for yr in ("2022", "2023", "2024", "2025", "2026", "2027")):
+        if "ford" in low or "mustang" in low:
+            return _ford_nextgen
+        if "toyota" in low or "camry" in low:
+            return _toyota_nextgen
+        return _chevy_nextgen
+    return None
+
+
 def has_dedicated_adapter(car_path: str | None = None, car_id: int | None = None) -> bool:
     """Return True when Tenths has a dedicated physics & setup profile for this car."""
-    if car_path and car_path.lower() in _BY_PATH:
+    if _resolve_nextgen_alias(car_path) is not None:
         return True
     if car_id is not None and car_id in _BY_ID:
         return True
@@ -84,8 +121,9 @@ def has_dedicated_adapter(car_path: str | None = None, car_id: int | None = None
 
 def get_car_adapter(car_path: str | None = None, car_id: int | None = None) -> CarProfileAdapter:
     """Return the matching CarProfileAdapter, falling back cleanly for unknown GT3 cars."""
-    if car_path and car_path.lower() in _BY_PATH:
-        return _BY_PATH[car_path.lower()]
+    resolved = _resolve_nextgen_alias(car_path)
+    if resolved is not None:
+        return resolved
     if car_id is not None and car_id in _BY_ID:
         return _BY_ID[car_id]
     return _FALLBACK
@@ -94,3 +132,73 @@ def get_car_adapter(car_path: str | None = None, car_id: int | None = None) -> C
 def list_car_adapters() -> list[CarProfileAdapter]:
     """Return all registered Car Profile Adapters."""
     return list(_ADAPTERS)
+
+
+_NASCAR_TOKENS = (
+    "stockcars",
+    "trucks",
+    "xfinity",
+    "arca",
+    "nascar",
+    "latemodel",
+    "streetstock",
+    "legends",
+    "modified",
+)
+_DIRT_OVAL_TOKENS = ("dirt", "sprint", "midget", "ump")
+_GT3_TOKENS = (
+    "gt3",
+    "mustanggt3",
+    "porsche992rgt3",
+    "ferrari296",
+    "bmwm4gt3",
+    "mclaren720s",
+    "corvettez06gt3",
+    "huracangt3",
+    "nsxgt3",
+    "amvantagegt3",
+    "mercedesamggt3",
+)
+_PROTOTYPE_TOKENS = ("gtp", "lmp2", "lmp3", "hpd", "p217", "963", "499p", "arx", "vseriesr")
+_GT4_TOURING_TOKENS = ("gt4", "tcr", "porsche992cup", "mx5", "gr86", "cliocup", "fr500s", "touring")
+_OPEN_WHEEL_TOKENS = (
+    "formula",
+    "f1",
+    "f3",
+    "f4",
+    "ir18",
+    "indy",
+    "dallara",
+    "superformula",
+    "ff1600",
+    "vee",
+    "skipbarber",
+    "usf2000",
+    "pm18",
+)
+
+
+def infer_car_group(
+    car_path: str | None,
+    car_name: str | None = None,
+    discipline: str | None = None,
+) -> tuple[str, str]:
+    """Classify an iRacing car into a friendly car group (key, label) for scoped telemetry layouts."""
+    haystack = f"{car_path or ''} {car_name or ''}".lower()
+    compact = haystack.replace(" ", "").replace("_", "").replace("-", "")
+
+    if discipline == "nascar_nextgen" or any(tok in haystack or tok in compact for tok in _NASCAR_TOKENS):
+        if any(tok in haystack or tok in compact for tok in _DIRT_OVAL_TOKENS):
+            return ("dirt_oval", "Dirt Oval")
+        return ("nascar", "NASCAR / Stock Cars")
+    if any(tok in haystack or tok in compact for tok in _DIRT_OVAL_TOKENS):
+        return ("dirt_oval", "Dirt Oval")
+    if discipline == "gt3" or any(tok in haystack or tok in compact for tok in _GT3_TOKENS):
+        return ("gt3", "GT3")
+    if any(tok in haystack or tok in compact for tok in _PROTOTYPE_TOKENS):
+        return ("prototype", "Prototypes (GTP / LMP)")
+    if any(tok in haystack or tok in compact for tok in _GT4_TOURING_TOKENS):
+        return ("gt4_touring", "GT4 / Touring / Cup")
+    if any(tok in haystack or tok in compact for tok in _OPEN_WHEEL_TOKENS):
+        return ("open_wheel", "Open Wheel / Formula")
+    return ("other", "Other Cars")

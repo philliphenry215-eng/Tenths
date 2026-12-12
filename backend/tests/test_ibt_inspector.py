@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cars import get_car_adapter
-from app.db import get_db_path, get_session, get_session_laps
+from app.db import CURRENT_TIMING_VERSION, get_db_path, get_session, get_session_laps
 from app.main import app
 from app.parser import extract_and_filter_laps, read_ibt
 from app.physics.engineer import build_engineer_report
@@ -272,7 +272,7 @@ def test_stale_timing_version_auto_refresh_in_place(tmp_path: Path, temp_db: Pat
 
     sess = get_session(sid)
     assert sess is not None
-    assert sess["timing_version"] == 2
+    assert sess["timing_version"] == CURRENT_TIMING_VERSION
     assert sess["best_clean_lap_time_sec"] == pytest.approx(29.876, abs=0.001)
     laps = {l["lap_number"]: l for l in get_session_laps(sid)}
     assert laps[1]["timing_source"] == "iracing_official"
@@ -308,3 +308,108 @@ def test_find_speed_qualifying_vs_race_always_pushes_boundaries(tmp_path: Path, 
     assert q_data["stint_analysis"]["clean_lap_count"] == 1
     assert "Qualifying" in q_data["stint_analysis"]["short_vs_long_summary"]
     assert "long-run" in r_data["stint_analysis"]["short_vs_long_summary"].lower()
+
+
+def test_workbench_session_meta_fast_laps_and_multi_overlay(tmp_path: Path, temp_db: Path) -> None:
+    """Test starring/notes, fast lap listing, same-run & cross-run multi-lap overlay, and setup blueprint."""
+    truck_a = _build_synthetic_truck_ibt(tmp_path / "trucks_kansas 2026-11-30 21-15-00.ibt")
+    gt3_b = build_synthetic_ibt(tmp_path / "gt3_daytona 2026-11-30 22-05-00.ibt", rear_wing_deg=4, front_arb=5)
+    client = TestClient(app)
+
+    sid_a = client.post("/api/sessions/import", json={"file_path": str(truck_a)}).json()["session_id"]
+    sid_b = client.post("/api/sessions/import", json={"file_path": str(gt3_b)}).json()["session_id"]
+
+    # recorded_at inferred from filename & sorted newest first
+    sess_list = client.get("/api/sessions").json()["sessions"]
+    by_id = {s["id"]: s for s in sess_list}
+    assert by_id[sid_a]["recorded_at"] == "2026-11-30T21:15:00"
+    assert by_id[sid_b]["recorded_at"] == "2026-11-30T22:05:00"
+    assert by_id[sid_a]["is_starred"] is False
+
+    # PATCH /api/sessions/{id}/meta
+    meta_resp = client.patch(
+        f"/api/sessions/{sid_a}/meta",
+        json={"is_starred": True, "driver_note": "Strong turn-in at Kansas"},
+    )
+    assert meta_resp.status_code == 200
+    assert meta_resp.json()["session"]["is_starred"] is True
+    assert meta_resp.json()["session"]["driver_note"] == "Strong turn-in at Kansas"
+
+    # GET /api/sessions/{id}/laps fast summary
+    laps_resp = client.get(f"/api/sessions/{sid_a}/laps")
+    assert laps_resp.status_code == 200
+    laps_data = laps_resp.json()
+    assert len(laps_data["laps"]) >= 2
+
+    # POST /api/ibt/multi-overlay with 2 laps from the SAME run + 1 lap from ANOTHER run
+    ovl = client.post(
+        "/api/ibt/multi-overlay",
+        json={
+            "laps": [
+                {"session_id": sid_a, "lap_number": 1},
+                {"session_id": sid_a, "lap_number": 2},
+                {"session_id": sid_b, "lap_number": 1},
+            ],
+            "ref_index": 0,
+            "channels": ["Speed", "Throttle", "Brake"],
+            "points": 500,
+        },
+    )
+    assert ovl.status_code == 200
+    ovl_json = ovl.json()
+    assert len(ovl_json["laps"]) == 3
+    assert ovl_json["laps"][0]["is_reference"] is True
+    assert ovl_json["laps"][0]["total_delta_sec"] == 0.0
+    assert ovl_json["laps"][1]["total_delta_sec"] == pytest.approx(30.412 - 29.876, abs=0.005)
+    assert len(ovl_json["setup_diff_groups"]) == 1
+
+    # GET /api/sessions/{id}/setup-blueprint on both Truck/Oval and GT3 schemas
+    bp_truck = client.get(f"/api/sessions/{sid_a}/setup-blueprint")
+    assert bp_truck.status_code == 200
+    bp_truck_json = bp_truck.json()
+    assert bp_truck_json["zones"]["front"]["groups"]
+    assert bp_truck_json["zones"]["left_front"]["tire_temps"]["labels"] == ["O", "M", "I"]
+    assert bp_truck_json["zones"]["right_front"]["tire_temps"]["labels"] == ["I", "M", "O"]
+
+    gt3_c = build_synthetic_ibt(tmp_path / "gt3_daytona_mod 2026-11-30 22-30-00.ibt", rear_wing_deg=6, front_arb=3)
+    sid_c = client.post("/api/sessions/import", json={"file_path": str(gt3_c)}).json()["session_id"]
+    bp_gt3 = client.get(
+        f"/api/sessions/{sid_b}/setup-blueprint",
+        params={"compare_session_ids": str(sid_c)},
+    )
+    assert bp_gt3.status_code == 200
+    bp_gt3_json = bp_gt3.json()
+    assert bp_gt3_json["changed_count"] >= 2
+    assert bp_gt3_json["zones"]["front"]["groups"]
+    assert bp_gt3_json["zones"]["left_front"]["groups"]
+    assert bp_gt3_json["zones"]["right_front"]["groups"]
+    assert bp_gt3_json["zones"]["left_rear"]["groups"]
+    assert bp_gt3_json["zones"]["right_rear"]["groups"]
+    assert bp_gt3_json["zones"]["rear"]["groups"]
+
+
+@pytest.mark.skipif(not REAL_LATEST_IBT.is_file(), reason="Real Daytona .ibt file not present")
+def test_real_daytona_ibt_track_map_gps_extraction(temp_db: Path) -> None:
+    """Verify real Daytona .ibt yields GPS track_map coordinates in multi-overlay."""
+    client = TestClient(app)
+    sid = client.post("/api/sessions/import", json={"file_path": str(REAL_LATEST_IBT)}).json()["session_id"]
+    laps = client.get(f"/api/sessions/{sid}/laps").json()["laps"]
+    clean = [l for l in laps if l["is_clean"]]
+    assert len(clean) >= 2
+    ovl = client.post(
+        "/api/ibt/multi-overlay",
+        json={
+            "laps": [
+                {"session_id": sid, "lap_number": clean[0]["lap_number"]},
+                {"session_id": sid, "lap_number": clean[1]["lap_number"]},
+            ],
+            "ref_index": 0,
+            "channels": ["Speed", "Throttle", "Brake", "SteeringWheelAngle"],
+            "points": 600,
+        },
+    )
+    assert ovl.status_code == 200
+    data = ovl.json()
+    assert data["track_map"] is not None
+    assert data["track_map"]["source"] == "gps"
+    assert len(data["track_map"]["x"]) == 360

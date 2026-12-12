@@ -12,6 +12,7 @@ import {
   Sparkles,
   Timer,
   TrendingUp,
+  Wind,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { fetchEngineerReport } from "../api/client";
@@ -25,6 +26,7 @@ import type {
   StintLapPoint,
 } from "../types/api";
 import {
+  convertSpeedMps,
   formatFuelL,
   formatLapTime,
   formatSetupParam,
@@ -266,11 +268,66 @@ export function FindSpeedView({
               </div>
             </div>
 
-            <div className="verdict-banner" style={{ marginBottom: 0 }}>
+            <div className="verdict-banner" style={{ marginBottom: report.aero_telemetry ? "0.65rem" : 0 }}>
               <Sparkles size={17} style={{ color: "var(--accent)", flexShrink: 0 }} />
               <span>{localizeUnitsText(report.headline_verdict, units)}</span>
             </div>
+
+            {report.aero_telemetry && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: "0.45rem",
+                  fontSize: "0.78rem",
+                  color: "var(--text-muted)",
+                }}
+              >
+                <span className="badge badge-neutral num">
+                  <Wind size={12} /> Wind{" "}
+                  {convertSpeedMps(report.aero_telemetry.weather.wind_vel_mps, units)}{" "}
+                  {units === "standard" ? "mph" : "km/h"} {report.aero_telemetry.weather.wind_compass}
+                </span>
+                <span className="badge badge-neutral num">
+                  Air Density {report.aero_telemetry.weather.air_density_kg_m3.toFixed(3)} kg/m³ (
+                  {report.aero_telemetry.weather.density_delta_vs_isa_pct > 0 ? "+" : ""}
+                  {report.aero_telemetry.weather.density_delta_vs_isa_pct.toFixed(1)}% vs std)
+                </span>
+                {report.aero_telemetry.measured_l_over_d != null && (
+                  <span className="badge badge-blue num">
+                    Measured Aero L/D {report.aero_telemetry.measured_l_over_d.toFixed(2)}
+                  </span>
+                )}
+                {report.aero_telemetry.draft_suspected && (
+                  <span className="badge badge-amber">Draft / Tow Suspected</span>
+                )}
+                <span>{localizeUnitsText(report.aero_telemetry.weather.wind_impact_summary, units)}</span>
+              </div>
+            )}
           </section>
+
+          {/* Your Custom Watch Metric Alerts (Read-Only from IBT Reader Watch Rules) */}
+          {report.watch_metric_alerts && report.watch_metric_alerts.length > 0 && (
+            <section className="card" aria-label="Custom Watch Metric Alerts">
+              <div className="card-header">
+                <h3 className="card-title">
+                  <AlertTriangle size={17} style={{ color: "var(--status-amber)" }} /> Your Watch Metric Alerts (
+                  {report.watch_metric_alerts.length})
+                </h3>
+                <button type="button" className="btn btn-sm" onClick={onOpenIbtReader}>
+                  Inspect in IBT Reader <ArrowRight size={13} />
+                </button>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+                {report.watch_metric_alerts.map((wm) => (
+                  <div key={wm.channel_key} className="alert-box alert-amber">
+                    <strong>{wm.name}:</strong> {localizeUnitsText(wm.alert_summary || "", units)}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Non-GT3 Car Notice */}
           {!report.has_physics_profile && (

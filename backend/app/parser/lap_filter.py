@@ -55,16 +55,16 @@ class ExtractedLap:
     """Full lap payload combining summary metrics and 1,000-point track-aligned profile."""
 
     summary: LapSummary
-    binned_profile: dict[str, list[float]]
+    binned_profile: dict[str, Any]
 
 
-def serialize_binned_profile(profile: dict[str, list[float]]) -> bytes:
+def serialize_binned_profile(profile: dict[str, Any]) -> bytes:
     """Compress a 1,000-point lap profile dictionary into a compact SQLite BLOB."""
     payload = json.dumps(profile, separators=(",", ":")).encode("utf-8")
     return zlib.compress(payload, level=6)
 
 
-def deserialize_binned_profile(blob: bytes) -> dict[str, list[float]]:
+def deserialize_binned_profile(blob: bytes) -> dict[str, Any]:
     """Decompress a SQLite BLOB back into a 1,000-point lap profile dictionary."""
     raw = zlib.decompress(blob).decode("utf-8")
     return json.loads(raw)
@@ -83,9 +83,10 @@ def _extract_corner_ride_heights_mm(
     """Read direct corner + splitter ride heights (mm) or reconstruct from shock deflection."""
     direct_keys = ("LFrideHeight", "RFrideHeight", "LRrideHeight", "RRrideHeight")
     if all(k in channels and _has_signal(channels[k][mask]) for k in direct_keys):
+        lr_offset_mm = float(priors.lr_rh_sensor_offset_mm) if priors is not None else 0.0
         lf = channels["LFrideHeight"][mask] * 1000.0
         rf = channels["RFrideHeight"][mask] * 1000.0
-        lr = channels["LRrideHeight"][mask] * 1000.0
+        lr = channels["LRrideHeight"][mask] * 1000.0 + lr_offset_mm
         rr = channels["RRrideHeight"][mask] * 1000.0
         if "CFSRrideHeight" in channels and _has_signal(channels["CFSRrideHeight"][mask]):
             cfsr = channels["CFSRrideHeight"][mask] * 1000.0
@@ -369,7 +370,7 @@ def extract_and_filter_laps(
             )
         else:
             elapsed_series = [round(float(v * duration_sec), 4) for v in grid]
-        binned_profile: dict[str, list[float]] = {
+        binned_profile: dict[str, Any] = {
             "lap_dist_pct": [round(float(v), 4) for v in grid],
             "elapsed_sec": elapsed_series,
             "speed_mps": _resample_series(dist_pct, speed, grid),
@@ -386,6 +387,11 @@ def extract_and_filter_laps(
             "brake": _resample_series(dist_pct, channels.get("Brake", zeros)[mask] if "Brake" in channels else zeros, grid),
             "brake_abs": _resample_series(dist_pct, channels.get("BrakeABSactive", zeros)[mask].astype(np.float64) if "BrakeABSactive" in channels else zeros, grid),
         }
+        if "YawNorth" in channels and _has_signal(channels["YawNorth"][mask]):
+            # Unwrap angle before resampling so 0 <-> 2*pi compass wrap doesn't interpolate across pi
+            unwrapped = np.unwrap(channels["YawNorth"][mask].astype(np.float64))
+            resampled_unwrapped = _resample_series(dist_pct, unwrapped, grid)
+            binned_profile["yaw_north_rad"] = [round(float(v % (2.0 * np.pi)), 4) for v in resampled_unwrapped]
         if static_shock_defl is not None and all(
             k in channels and _has_signal(channels[k][mask])
             for k in ("LFshockDefl", "RFshockDefl", "LRshockDefl", "RRshockDefl")
@@ -403,6 +409,12 @@ def extract_and_filter_laps(
             binned_profile["rr_shock_comp_mm"] = _resample_series(
                 dist_pct, channels["RRshockDefl"][mask] * 1000.0 - rr_s0, grid
             )
+
+        from app.physics.shock_analyzer import compute_lap_shock_histograms_60hz
+
+        shock_hist = compute_lap_shock_histograms_60hz(channels, mask, tick_rate=tick_rate)
+        if shock_hist is not None:
+            binned_profile["shock_histograms"] = shock_hist
 
         summary = LapSummary(
             lap_number=lap_num,

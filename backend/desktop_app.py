@@ -65,6 +65,83 @@ def _ensure_stdio_for_pythonw() -> None:
         sys.stderr = log_fh
 
 
+_APP_USER_MODEL_ID = "Tenths.iRacing.SetupSimulator"
+
+
+def _set_windows_app_id() -> None:
+    """Assign Tenths its own Windows AppUserModelID so the taskbar uses Tenths' icon instead of pythonw.exe."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _apply_win32_window_icons(window: object, icon_path: str, icon_handles: list[int]) -> None:
+    """Apply crisp small (16px titlebar) and big (48px taskbar/Alt-Tab) Win32 icons directly to the HWND."""
+    if os.name != "nt" or not icon_path or not os.path.isfile(icon_path):
+        return
+    try:
+        import ctypes
+
+        native = getattr(window, "native", None)
+        handle_obj = getattr(native, "Handle", None)
+        if handle_obj is None:
+            return
+        hwnd = int(handle_obj.ToInt64())
+        if not hwnd:
+            return
+
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+
+        h_small = user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        h_big = user32.LoadImageW(None, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        if h_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+            icon_handles.append(int(h_small))
+        if h_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+            icon_handles.append(int(h_big))
+    except Exception:
+        pass
+
+
+def _destroy_win32_icons(icon_handles: list[int]) -> None:
+    if os.name != "nt" or not icon_handles:
+        return
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+        for h in icon_handles:
+            if h:
+                user32.DestroyIcon(ctypes.c_void_p(h))
+        icon_handles.clear()
+    except Exception:
+        pass
+
+
 def _notify_user_error(message: str) -> None:
     if sys.stderr is not None:
         print(f"ERROR: {message}", file=sys.stderr)
@@ -90,8 +167,10 @@ def main(argv: list[str] | None = None) -> int:
 
     server: uvicorn.Server | None = None
     server_thread: threading.Thread | None = None
+    icon_handles: list[int] = []
 
     try:
+        _set_windows_app_id()
         dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
         if not dist_index.is_file():
             _notify_user_error(
@@ -127,7 +206,13 @@ def main(argv: list[str] | None = None) -> int:
         storage_dir = _REPO_ROOT / "data" / "webview_cache"
         storage_dir.mkdir(parents=True, exist_ok=True)
 
-        webview.create_window(
+        icon_candidates = (
+            _REPO_ROOT / "frontend" / "dist" / "favicon.ico",
+            _REPO_ROOT / "frontend" / "public" / "favicon.ico",
+        )
+        icon_path = next((str(p) for p in icon_candidates if p.is_file()), None)
+
+        window = webview.create_window(
             title="Tenths — iRacing Setup Engineer & Telemetry Simulator",
             url=f"{base_url}/",
             width=1480,
@@ -135,10 +220,13 @@ def main(argv: list[str] | None = None) -> int:
             min_size=(1024, 680),
             background_color="#0B0D12",
         )
+        if window is not None and icon_path is not None:
+            window.events.shown += lambda: _apply_win32_window_icons(window, icon_path, icon_handles)
         webview.start(
             gui="edgechromium",
             private_mode=False,
             storage_path=str(storage_dir),
+            icon=icon_path,
         )
         return 0
     except Exception as exc:
@@ -149,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         _notify_user_error(f"{exc}\n\nDetails saved to data\\desktop_app.log")
         return 1
     finally:
+        _destroy_win32_icons(icon_handles)
         if server is not None:
             server.should_exit = True
         if server_thread is not None:

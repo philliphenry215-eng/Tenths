@@ -56,17 +56,32 @@ class MechanicalBalanceResult(BaseModel):
 
 
 def compute_axle_roll_stiffness(setup: CanonicalGT3Setup, priors: CarPhysicalPriors) -> tuple[float, float]:
-    """Compute front and rear total roll stiffness (Nm/deg) from springs + ARB blades."""
+    """Compute front and rear total roll stiffness (Nm/deg) from springs (left/right aware) + ARB blades."""
     deg_to_rad = math.pi / 180.0
+    lf_sp = setup.lf_spring_n_mm if setup.lf_spring_n_mm is not None else setup.front_spring_n_mm
+    rf_sp = setup.rf_spring_n_mm if setup.rf_spring_n_mm is not None else setup.front_spring_n_mm
+    lr_sp = setup.lr_spring_n_mm if setup.lr_spring_n_mm is not None else setup.rear_spring_n_mm
+    rr_sp = setup.rr_spring_n_mm if setup.rr_spring_n_mm is not None else setup.rear_spring_n_mm
+
     # Convert N/mm -> N/m (* 1000)
-    k_w_f_nm = setup.front_spring_n_mm * (priors.front_motion_ratio ** 2) * 1000.0
-    k_w_r_nm = setup.rear_spring_n_mm * (priors.rear_motion_ratio ** 2) * 1000.0
+    k_w_lf_nm = lf_sp * (priors.front_motion_ratio ** 2) * 1000.0
+    k_w_rf_nm = rf_sp * (priors.front_motion_ratio ** 2) * 1000.0
+    k_w_lr_nm = lr_sp * (priors.rear_motion_ratio ** 2) * 1000.0
+    k_w_rr_nm = rr_sp * (priors.rear_motion_ratio ** 2) * 1000.0
 
-    k_spring_phi_f = 0.5 * k_w_f_nm * (priors.front_track_m ** 2) * deg_to_rad
-    k_spring_phi_r = 0.5 * k_w_r_nm * (priors.rear_track_m ** 2) * deg_to_rad
+    k_spring_phi_f = 0.25 * (k_w_lf_nm + k_w_rf_nm) * (priors.front_track_m ** 2) * deg_to_rad
+    k_spring_phi_r = 0.25 * (k_w_lr_nm + k_w_rr_nm) * (priors.rear_track_m ** 2) * deg_to_rad
 
-    k_arb_phi_f = priors.front_arb_base_roll_nm_deg * (0.45 + 0.25 * max(0.0, setup.front_arb_blades))
-    k_arb_phi_r = priors.rear_arb_base_roll_nm_deg * (0.45 + 0.25 * max(0.0, setup.rear_arb_blades))
+    k_arb_phi_f = (
+        0.0
+        if setup.front_arb_attached is False
+        else priors.front_arb_base_roll_nm_deg * (0.45 + 0.25 * max(0.0, setup.front_arb_blades))
+    )
+    k_arb_phi_r = (
+        0.0
+        if setup.rear_arb_attached is False
+        else priors.rear_arb_base_roll_nm_deg * (0.45 + 0.25 * max(0.0, setup.rear_arb_blades))
+    )
 
     return (k_spring_phi_f + k_arb_phi_f), (k_spring_phi_r + k_arb_phi_r)
 
@@ -169,9 +184,16 @@ def simulate_mechanical_balance(
 
     us_base = compute_baseline_understeer_deg(profile, priors, turning_mask=turning)
 
+    d_wedge = (
+        float(target_setup.cross_weight_pct) - float(base_setup.cross_weight_pct)
+        if (target_setup.cross_weight_pct is not None and base_setup.cross_weight_pct is not None)
+        else 0.0
+    )
+
     # Check exact zero-change identity
     if (
         abs(d_lltd) < 1e-8
+        and abs(d_wedge) < 1e-6
         and np.allclose(aero_result.d_aero_bal_pct, 0.0)
         and abs(target_setup.front_bump_gap_mm - base_setup.front_bump_gap_mm) < 1e-6
         and abs(target_setup.rear_bump_gap_mm - base_setup.rear_bump_gap_mm) < 1e-6
@@ -184,45 +206,46 @@ def simulate_mechanical_balance(
         corner_load_w = np.clip(np.abs(a_y) / 14.0, 0.3, 1.5)
         d_us_lltd = multipliers.roll_lltd_scale * 8.5 * d_lltd * corner_load_w
 
-        # 2. Progressive bump-stop engagement delta in corners
-        f_eng_base = _bump_engagement_ratio(
-            np.asarray(aero_result.lf_rh_base_mm),
-            np.asarray(aero_result.rf_rh_base_mm),
-            base_setup.front_rh_mm,
-            base_setup.front_bump_gap_mm,
-            priors.front_motion_ratio,
-        )
-        f_eng_sim = _bump_engagement_ratio(
-            np.asarray(aero_result.lf_rh_sim_mm),
-            np.asarray(aero_result.rf_rh_sim_mm),
-            target_setup.front_rh_mm,
-            target_setup.front_bump_gap_mm,
-            priors.front_motion_ratio,
-        )
-        r_eng_base = _bump_engagement_ratio(
-            np.asarray(aero_result.lr_rh_base_mm),
-            np.asarray(aero_result.rr_rh_base_mm),
-            base_setup.rear_rh_mm,
-            base_setup.rear_bump_gap_mm,
-            priors.rear_motion_ratio,
-        )
-        r_eng_sim = _bump_engagement_ratio(
-            np.asarray(aero_result.lr_rh_sim_mm),
-            np.asarray(aero_result.rr_rh_sim_mm),
-            target_setup.rear_rh_mm,
-            target_setup.rear_bump_gap_mm,
-            priors.rear_motion_ratio,
-        )
-        # Only add explicit bump-stop stiffness shift when bump gap actually changed
-        d_gap_f = target_setup.front_bump_gap_mm - base_setup.front_bump_gap_mm
-        d_gap_r = target_setup.rear_bump_gap_mm - base_setup.rear_bump_gap_mm
+        # 2. Progressive bump-stop engagement delta in corners (GT3 / bump-stop cars only)
         d_us_bump = np.zeros_like(us_base)
-        if abs(d_gap_f) > 1e-6:
-            # Smaller gap -> positive engagement change -> more understeer
-            d_us_bump += multipliers.bump_stop_scale * 0.25 * (f_eng_sim - f_eng_base) - 0.03 * d_gap_f * np.maximum(f_eng_sim, 0.15)
-        if abs(d_gap_r) > 1e-6:
-            # Smaller rear gap -> rear engages earlier -> more oversteer
-            d_us_bump -= multipliers.bump_stop_scale * 0.25 * (r_eng_sim - r_eng_base) - 0.03 * d_gap_r * np.maximum(r_eng_sim, 0.15)
+        if priors.has_bump_rubber_gap:
+            f_eng_base = _bump_engagement_ratio(
+                np.asarray(aero_result.lf_rh_base_mm),
+                np.asarray(aero_result.rf_rh_base_mm),
+                base_setup.front_rh_mm,
+                base_setup.front_bump_gap_mm,
+                priors.front_motion_ratio,
+            )
+            f_eng_sim = _bump_engagement_ratio(
+                np.asarray(aero_result.lf_rh_sim_mm),
+                np.asarray(aero_result.rf_rh_sim_mm),
+                target_setup.front_rh_mm,
+                target_setup.front_bump_gap_mm,
+                priors.front_motion_ratio,
+            )
+            r_eng_base = _bump_engagement_ratio(
+                np.asarray(aero_result.lr_rh_base_mm),
+                np.asarray(aero_result.rr_rh_base_mm),
+                base_setup.rear_rh_mm,
+                base_setup.rear_bump_gap_mm,
+                priors.rear_motion_ratio,
+            )
+            r_eng_sim = _bump_engagement_ratio(
+                np.asarray(aero_result.lr_rh_sim_mm),
+                np.asarray(aero_result.rr_rh_sim_mm),
+                target_setup.rear_rh_mm,
+                target_setup.rear_bump_gap_mm,
+                priors.rear_motion_ratio,
+            )
+            # Only add explicit bump-stop stiffness shift when bump gap actually changed
+            d_gap_f = target_setup.front_bump_gap_mm - base_setup.front_bump_gap_mm
+            d_gap_r = target_setup.rear_bump_gap_mm - base_setup.rear_bump_gap_mm
+            if abs(d_gap_f) > 1e-6:
+                # Smaller gap -> positive engagement change -> more understeer
+                d_us_bump += multipliers.bump_stop_scale * 0.25 * (f_eng_sim - f_eng_base) - 0.03 * d_gap_f * np.maximum(f_eng_sim, 0.15)
+            if abs(d_gap_r) > 1e-6:
+                # Smaller rear gap -> rear engages earlier -> more oversteer
+                d_us_bump -= multipliers.bump_stop_scale * 0.25 * (r_eng_sim - r_eng_base) - 0.03 * d_gap_r * np.maximum(r_eng_sim, 0.15)
 
         # 3. Speed-weighted aero balance shift (+% front aero -> more oversteer = negative d_us)
         d_aero_bal = np.asarray(aero_result.d_aero_bal_pct, dtype=np.float64)
@@ -238,7 +261,12 @@ def simulate_mechanical_balance(
         diff_weight = np.where(entry | mid, np.clip(1.0 - 0.7 * throttle, 0.3, 1.0), np.where(exit_mask, 0.2, 0.0))
         d_us_diff = multipliers.diff_preload_scale * 0.005 * d_diff * diff_weight
 
-        d_us = np.where(turning, d_us_lltd + d_us_bump + d_us_aero + d_us_bias + d_us_diff, 0.0)
+        # 6. Cross weight / wedge (+% RF+LR diagonal -> tighter/+understeer on left turns, looser on right turns)
+        yaw_rate = np.asarray(profile["yaw_rate_rad_s"], dtype=np.float64)
+        turn_sign = np.where(yaw_rate >= 0.0, 1.0, -1.0)
+        d_us_wedge = multipliers.roll_lltd_scale * 0.35 * d_wedge * turn_sign * corner_load_w
+
+        d_us = np.where(turning, d_us_lltd + d_us_bump + d_us_aero + d_us_bias + d_us_diff + d_us_wedge, 0.0)
 
     us_sim = us_base + d_us
 
