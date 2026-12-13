@@ -2349,3 +2349,38 @@ export interface CrossTrackPlaybookMatch {
   seed_target_knobs?: Record<string, number>;
   seed_verdict?: LeanEngineerMove["twin_verdict"];
 }
+
+export interface UpdateCheckResponse {
+  status: "ok" | "offline" | "error";
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string | null;
+  release_notes: string;
+  published_at: string | null;
+  release_url: string;
+  installer_name: string | null;
+  installer_url: string | null;
+  installer_size_bytes: number | null;
+  checksum_url: string | null;
+  is_installed_exe: boolean;
+  error: string | null;
+}
+
+export interface UpdateDownloadStatus {
+  state: "idle" | "downloading" | "verifying" | "ready" | "installing" | "error";
+  version: string | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress_pct: number;
+  sha256: string | null;
+  checksum_verified: boolean;
+  downloaded_path: string | null;
+  error: string | null;
+}
+
+export interface UpdateInstallResponse {
+  launched: boolean;
+  exiting: boolean;
+  installer_path: string;
+}

@@ -43,6 +43,9 @@ import type {
   SessionListItem,
   SetupBlueprintResponse,
   SimulateResponse,
+  UpdateCheckResponse,
+  UpdateDownloadStatus,
+  UpdateInstallResponse,
   UserSettings,
   UserSettingsResponse,
   WatchMetricEval,
@@ -683,4 +686,26 @@ export async function saveEngineerStintPrefs(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+export async function checkForUpdatesApi(
+  force = false,
+  signal?: AbortSignal
+): Promise<UpdateCheckResponse> {
+  const qs = new URLSearchParams({ force: force ? "true" : "false" });
+  return requestJson(`/api/updates/check?${qs.toString()}`, { signal });
+}
+
+export async function startUpdateDownloadApi(): Promise<UpdateDownloadStatus> {
+  return requestJson("/api/updates/download", { method: "POST" });
+}
+
+export async function fetchUpdateStatusApi(
+  signal?: AbortSignal
+): Promise<UpdateDownloadStatus> {
+  return requestJson("/api/updates/status", { signal });
+}
+
+export async function installUpdateApi(): Promise<UpdateInstallResponse> {
+  return requestJson("/api/updates/install", { method: "POST" });
 }

@@ -1,5 +1,6 @@
 import {
   Compass,
+  Download,
   FileSpreadsheet,
   RefreshCw,
   Settings,
@@ -7,9 +8,13 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
+  checkForUpdatesApi,
   fetchCrewContext,
   fetchSessions,
+  fetchUpdateStatusApi,
   fetchUserSettings,
+  installUpdateApi,
+  startUpdateDownloadApi,
   syncLibraryApi,
   updateUserSettings,
   uploadSessionFile,
@@ -30,6 +35,8 @@ import type {
   CrewContextResponse,
   SessionListItem,
   ThemeId,
+  UpdateCheckResponse,
+  UpdateDownloadStatus,
   UserSettings,
 } from "./types/api";
 
@@ -70,6 +77,12 @@ export function App() {
   const [telemetryCheckedSessionIds, setTelemetryCheckedSessionIds] = useState<number[]>([]);
   const [engLaunchIntent, setEngLaunchIntent] = useState<"brief" | "pad" | "debrief" | null>(null);
   const [engLaunchNonce, setEngLaunchNonce] = useState<number>(0);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateDownloadStatus | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(null);
+  const [showUpdateNotes, setShowUpdateNotes] = useState<boolean>(false);
+  const autoInstallRequestedRef = useRef<boolean>(false);
 
   const tabRefs = useRef<Record<WorkspaceTab, HTMLButtonElement | null>>({
     reader: null,
@@ -237,6 +250,98 @@ export function App() {
     handleUpdateSettings(DEFAULT_SETTINGS);
   }, [handleUpdateSettings]);
 
+  const handleCheckUpdates = useCallback(async (force = false) => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForUpdatesApi(force);
+      setUpdateInfo(res);
+      if (force) setDismissedUpdateVer(null);
+    } catch {
+      // Quietly ignore offline errors during background check
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  const handleDownloadAndInstallUpdate = useCallback(async () => {
+    autoInstallRequestedRef.current = true;
+    try {
+      const st = await startUpdateDownloadApi();
+      setUpdateStatus(st);
+      if (st.state === "ready") {
+        autoInstallRequestedRef.current = false;
+        const inst = await installUpdateApi();
+        setUpdateStatus((prev) => (prev ? { ...prev, state: "installing" } : prev));
+        if (!inst.exiting) {
+          setSyncBanner(`Launched silent installer (${inst.installer_path}).`);
+        }
+      }
+    } catch (err: unknown) {
+      autoInstallRequestedRef.current = false;
+      setUpdateStatus({
+        state: "error",
+        version: updateInfo?.latest_version ?? null,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        progress_pct: 0,
+        sha256: null,
+        checksum_verified: false,
+        downloaded_path: null,
+        error: err instanceof Error ? err.message : "Could not start update download.",
+      });
+    }
+  }, [updateInfo?.latest_version]);
+
+  // Quiet background update check on startup
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void handleCheckUpdates(false);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [handleCheckUpdates]);
+
+  // Poll update download progress until ready/error, then launch installer
+  useEffect(() => {
+    if (!updateStatus || (updateStatus.state !== "downloading" && updateStatus.state !== "verifying")) {
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setInterval(() => {
+      void fetchUpdateStatusApi(ctrl.signal)
+        .then(async (st) => {
+          if (ctrl.signal.aborted) return;
+          setUpdateStatus(st);
+          if (st.state === "ready" && autoInstallRequestedRef.current) {
+            autoInstallRequestedRef.current = false;
+            try {
+              const inst = await installUpdateApi();
+              setUpdateStatus((prev) => (prev ? { ...prev, state: "installing" } : prev));
+              if (!inst.exiting) {
+                setSyncBanner(`Launched silent installer (${inst.installer_path}).`);
+              }
+            } catch (err: unknown) {
+              setUpdateStatus((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      state: "error",
+                      error: err instanceof Error ? err.message : "Failed to launch installer.",
+                    }
+                  : prev
+              );
+            }
+          }
+        })
+        .catch(() => {
+          /* ignore aborted poll */
+        });
+    }, 500);
+    return () => {
+      window.clearInterval(timer);
+      ctrl.abort();
+    };
+  }, [updateStatus]);
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -316,6 +421,71 @@ export function App() {
       </div>
 
       <main className="main-container">
+        {updateInfo?.update_available && dismissedUpdateVer !== updateInfo.latest_version && (
+          <div className="update-banner" role="region" aria-label="Software update available">
+            <div className="update-banner-main">
+              <div className="update-banner-copy">
+                <span className="badge badge-amber num">Update Ready</span>
+                <strong>Tenths v{updateInfo.latest_version} is available</strong>
+                <span style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
+                  (installed: v{updateInfo.current_version} — setups &amp; telemetry stay untouched)
+                </span>
+              </div>
+              <div className="update-banner-actions">
+                {updateInfo.release_notes && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setShowUpdateNotes((v) => !v)}
+                  >
+                    {showUpdateNotes ? "Hide Notes" : "What's New"}
+                  </button>
+                )}
+                {updateStatus?.state === "downloading" || updateStatus?.state === "verifying" ? (
+                  <span className="badge badge-blue num">
+                    {updateStatus.state === "verifying"
+                      ? "Verifying SHA-256..."
+                      : `Downloading ${updateStatus.progress_pct.toFixed(0)}%`}
+                  </span>
+                ) : updateStatus?.state === "installing" ? (
+                  <span className="badge badge-green">Installing &amp; Restarting...</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleDownloadAndInstallUpdate()}
+                  >
+                    <Download size={13} /> Download &amp; Install
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setDismissedUpdateVer(updateInfo.latest_version)}
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+            {(updateStatus?.state === "downloading" || updateStatus?.state === "verifying") && (
+              <div className="update-progress-track">
+                <div
+                  className="update-progress-fill"
+                  style={{ width: `${Math.max(4, updateStatus.progress_pct)}%` }}
+                />
+              </div>
+            )}
+            {updateStatus?.state === "error" && updateStatus.error && (
+              <div style={{ fontSize: "0.78rem", color: "var(--status-red)" }}>
+                Update failed: {updateStatus.error}
+              </div>
+            )}
+            {showUpdateNotes && updateInfo.release_notes && (
+              <pre className="update-notes-box">{updateInfo.release_notes}</pre>
+            )}
+          </div>
+        )}
+
         {error && (
           <div className="alert-box alert-red" style={{ marginBottom: "1rem" }}>
             {error}
@@ -422,6 +592,11 @@ export function App() {
               settings={settings}
               saving={savingSettings}
               saveNotice={settingsNotice}
+              updateInfo={updateInfo}
+              updateStatus={updateStatus}
+              checkingUpdate={checkingUpdate}
+              onCheckUpdates={() => void handleCheckUpdates(true)}
+              onDownloadAndInstall={() => void handleDownloadAndInstallUpdate()}
               onUpdate={handleUpdateSettings}
               onReset={handleResetSettings}
             />

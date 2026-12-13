@@ -54,3 +54,11 @@ if ($IsccCmd) {
 } else {
     Write-Host "Built portable zip in $ReleaseDir (install Inno Setup 6 to build Setup .exe locally)." -ForegroundColor Yellow
 }
+
+# 7. Write SHA256SUMS.txt for all release files
+$SumLines = @()
+Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
+    $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $SumLines += "$h  $($_.Name)"
+}
+Set-Content -Path (Join-Path $ReleaseDir "SHA256SUMS.txt") -Value $SumLines -Encoding Ascii

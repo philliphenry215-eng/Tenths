@@ -79,6 +79,7 @@ from app.services import (
     auto_calibrate_if_needed,
     build_car_spatial_setup,
     build_multi_lap_shock_histograms,
+    check_for_updates,
     evaluate_watch_metrics_for_lap,
     get_ibt_lap_channels,
     get_ibt_lap_overlay,
@@ -86,9 +87,12 @@ from app.services import (
     get_ibt_overview,
     get_math_catalog_for_scope,
     get_session_lap_summaries,
+    get_update_status,
     ingest_ibt_file,
+    install_downloaded_update,
     preview_ibt_math_formula,
     refresh_stale_sessions_timing,
+    start_update_download,
     sync_telemetry_library,
 )
 from app.services.math_engine import (
@@ -1456,3 +1460,33 @@ def put_engineer_stint_prefs(req: EngineerStintPrefsRequest) -> dict[str, Any]:
         qual_laps=req.qual_laps,
         long_run_laps=req.long_run_laps,
     )
+
+
+@router.get("/updates/check")
+def get_updates_check(force: bool = Query(default=False)) -> dict[str, Any]:
+    """Check GitHub Releases for a newer Tenths Windows installer."""
+    return check_for_updates(force=force)
+
+
+@router.post("/updates/download")
+def post_updates_download() -> dict[str, Any]:
+    """Start downloading the latest installer in the background with SHA-256 verification."""
+    try:
+        return start_update_download()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/updates/status")
+def get_updates_status() -> dict[str, Any]:
+    """Return live download & checksum verification progress."""
+    return get_update_status()
+
+
+@router.post("/updates/install")
+def post_updates_install() -> dict[str, Any]:
+    """Launch the downloaded silent installer and exit installed Tenths.exe cleanly."""
+    try:
+        return install_downloaded_update()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

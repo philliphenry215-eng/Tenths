@@ -1,14 +1,17 @@
 import {
   Check,
   Compass,
+  Download,
+  ExternalLink,
   Eye,
   Palette,
+  RefreshCw,
   RotateCcw,
   Ruler,
   Settings,
   FileSpreadsheet,
 } from "lucide-react";
-import type { UserSettings } from "../types/api";
+import type { UpdateCheckResponse, UpdateDownloadStatus, UserSettings } from "../types/api";
 import {
   FONT_SCALE_OPTIONS,
   STARTING_TAB_OPTIONS,
@@ -26,6 +29,11 @@ interface SettingsViewProps {
   settings: UserSettings;
   saving: boolean;
   saveNotice: string | null;
+  updateInfo?: UpdateCheckResponse | null;
+  updateStatus?: UpdateDownloadStatus | null;
+  checkingUpdate?: boolean;
+  onCheckUpdates?: () => void;
+  onDownloadAndInstall?: () => void;
   onUpdate: (patch: Partial<UserSettings>) => void;
   onReset: () => void;
 }
@@ -34,6 +42,11 @@ export function SettingsView({
   settings,
   saving,
   saveNotice,
+  updateInfo = null,
+  updateStatus = null,
+  checkingUpdate = false,
+  onCheckUpdates,
+  onDownloadAndInstall,
   onUpdate,
   onReset,
 }: SettingsViewProps) {
@@ -287,6 +300,101 @@ export function SettingsView({
             );
           })}
         </div>
+      </section>
+
+      {/* Card 5: Updates & Version */}
+      <section className="card settings-card" aria-labelledby="settings-updates-title">
+        <div className="card-header" style={{ marginBottom: 0 }}>
+          <h3 id="settings-updates-title" className="card-title" style={{ fontSize: "1.1rem" }}>
+            Updates &amp; Version
+          </h3>
+          <span
+            className={`badge num ${
+              updateInfo?.update_available
+                ? "badge-amber"
+                : updateInfo?.status === "offline"
+                ? "badge-neutral"
+                : "badge-green"
+            }`}
+          >
+            {updateInfo?.update_available
+              ? `v${updateInfo.latest_version} Available`
+              : updateInfo?.status === "offline"
+              ? "Offline"
+              : `Up to Date (v${updateInfo?.current_version ?? APP_VERSION})`}
+          </span>
+        </div>
+
+        <p className="settings-card-desc">
+          Tenths updates itself from GitHub Releases while keeping all your imported <code>.ibt</code> laps, setups,
+          and Tech Limits safely untouched.
+        </p>
+
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.55rem" }}>
+          {onCheckUpdates && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={checkingUpdate}
+              onClick={onCheckUpdates}
+            >
+              <RefreshCw size={13} className={checkingUpdate ? "spin" : undefined} />{" "}
+              {checkingUpdate ? "Checking GitHub..." : "Check for Updates"}
+            </button>
+          )}
+
+          {updateInfo?.update_available && onDownloadAndInstall && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={
+                updateStatus?.state === "downloading" ||
+                updateStatus?.state === "verifying" ||
+                updateStatus?.state === "installing"
+              }
+              onClick={onDownloadAndInstall}
+            >
+              <Download size={13} />{" "}
+              {updateStatus?.state === "downloading"
+                ? `Downloading ${updateStatus.progress_pct.toFixed(0)}%...`
+                : updateStatus?.state === "verifying"
+                ? "Verifying SHA-256..."
+                : updateStatus?.state === "installing"
+                ? "Installing & Restarting..."
+                : `Download & Install v${updateInfo.latest_version}`}
+            </button>
+          )}
+
+          <a
+            className="btn btn-sm"
+            href={updateInfo?.release_url || "https://github.com/philliphenry215-eng/Tenths/releases"}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ExternalLink size={13} /> View Releases
+          </a>
+        </div>
+
+        {(updateStatus?.state === "downloading" || updateStatus?.state === "verifying") && (
+          <div className="update-progress-track" style={{ marginTop: "0.55rem" }}>
+            <div
+              className="update-progress-fill"
+              style={{ width: `${Math.max(4, updateStatus.progress_pct)}%` }}
+            />
+          </div>
+        )}
+
+        {updateStatus?.state === "error" && updateStatus.error && (
+          <div className="alert-box alert-red" style={{ marginTop: "0.55rem", marginBottom: 0 }}>
+            {updateStatus.error}
+          </div>
+        )}
+
+        {updateInfo?.update_available && updateInfo.release_notes && (
+          <pre className="update-notes-box" style={{ marginTop: "0.55rem" }}>
+            {updateInfo.release_notes}
+          </pre>
+        )}
       </section>
     </div>
   );
