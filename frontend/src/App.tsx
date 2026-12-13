@@ -25,6 +25,7 @@ import {
   saveCachedSettings,
   SETTINGS_STORAGE_KEY,
 } from "./utils/settings";
+import { APP_VERSION } from "./utils/version";
 import type {
   CrewContextResponse,
   SessionListItem,
@@ -244,7 +245,7 @@ export function App() {
             <div className="brand-lockup">
               <h1 className="sr-only">Tenths</h1>
               <TenthsWordmark theme={theme} className="brand-wordmark" />
-              <p className="brand-sub">iRacing Telemetry &amp; Setup Workbench</p>
+              <p className="brand-sub">iRacing Telemetry &amp; Setup Workbench · v{APP_VERSION}</p>
             </div>
           </div>
 

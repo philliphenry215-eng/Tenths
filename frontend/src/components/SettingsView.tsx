@@ -14,6 +14,7 @@ import {
   STARTING_TAB_OPTIONS,
   THEME_OPTIONS,
 } from "../utils/settings";
+import { APP_VERSION } from "../utils/version";
 import {
   formatLengthMm,
   formatSetupParam,
@@ -47,6 +48,7 @@ export function SettingsView({
             <Settings size={18} /> Settings &amp; Display Preferences
           </h2>
           <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+            <span className="badge badge-neutral num">v{APP_VERSION}</span>
             <span className={`badge ${saving ? "badge-amber" : "badge-green"}`}>
               {saving ? "Saving..." : saveNotice ?? "Saved on this PC"}
             </span>

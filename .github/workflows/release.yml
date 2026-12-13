@@ -1,0 +1,108 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (defaults to VERSION file)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_name }}".StartsWith("v")) {
+            $v = "${{ github.ref_name }}".Substring(1)
+          } elseif ("${{ inputs.version }}".Trim() -ne "") {
+            $v = "${{ inputs.version }}".Trim().TrimStart("v")
+          } else {
+            $v = (Get-Content VERSION -Raw).Trim()
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release version: $v"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend production bundle
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install Python dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pyinstaller
+
+      - name: Run backend tests
+        shell: pwsh
+        run: |
+          python -m pytest -c backend/pytest.ini backend/tests
+
+      - name: Build Tenths Windows bundle with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm packaging/tenths.spec
+
+      - name: Smoke test frozen executable
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "$PWD\dist\Tenths\Tenths.exe" -ArgumentList "--headless-smoke" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Frozen headless smoke check failed (exit $($p.ExitCode))" }
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $ver = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path "dist\Tenths\*" -DestinationPath "release\Tenths-Portable-v$ver-win64.zip"
+
+      - name: Compile Inno Setup Windows Installer
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" packaging\Tenths.iss
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          generate_release_notes: true
+          files: |
+            release/Tenths-Setup-v*.exe
+            release/Tenths-Portable-v*-win64.zip

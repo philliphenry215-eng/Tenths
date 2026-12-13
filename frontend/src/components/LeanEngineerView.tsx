@@ -9,6 +9,7 @@ import {
   GitCompareArrows,
   Layers,
   Route,
+  ShieldCheck,
   Sliders,
   Timer,
   Wind,
@@ -38,10 +39,10 @@ import {
   type UnitSystem,
 } from "../utils/units";
 import { AbDebriefPanel } from "./AbDebriefPanel";
-import { DoeLabView } from "./DoeLabView";
 import { SetupDesignerPanel } from "./SetupDesignerPanel";
+import { TechLimitsPanel } from "./TechLimitsPanel";
 
-export type LeanEngineerSubTab = "brief" | "pad" | "plan";
+export type LeanEngineerSubTab = "brief" | "pad" | "plan" | "tech";
 
 interface SavedEngDraft {
   baselineSessionId: number;
@@ -106,18 +107,17 @@ function formatChangeVal(val: number, unit: string, units: UnitSystem): string {
   return `${Number.isInteger(val) ? val : val.toFixed(2)} ${unit}`;
 }
 
+function formatTrackDist(km: number | undefined | null, units: UnitSystem): string {
+  if (km == null || !Number.isFinite(km) || km <= 0) return "—";
+  return units === "standard" ? `${(km * 0.621371).toFixed(2)} mi` : `${km.toFixed(2)} km`;
+}
+
 export function LeanEngineerView({
   context,
   units,
-  theme,
-  fontScale = 1,
-  highContrast = false,
-  syncing,
   syncedSessionIds = [],
   initialIntent = null,
   launchNonce = 0,
-  onSyncNow,
-  onUploadFile,
   onOpenInTelemetry,
 }: LeanEngineerViewProps) {
   const cars = useMemo(() => context?.cars ?? [], [context]);
@@ -126,6 +126,7 @@ export function LeanEngineerView({
   const [baselineSessionId, setBaselineSessionId] = useState<number | null>(null);
   const [subTab, setSubTab] = useState<LeanEngineerSubTab>("brief");
   const [openDebrief, setOpenDebrief] = useState<boolean>(false);
+  const [rulesRefreshTick, setRulesRefreshTick] = useState<number>(0);
 
   // Engineer brief state
   const [brief, setBrief] = useState<LeanEngineerBriefResponse | null>(null);
@@ -199,6 +200,7 @@ export function LeanEngineerView({
       setLoadingBrief(true);
       setBriefError(null);
       try {
+        void rulesRefreshTick;
         const res = await fetchLeanEngineerBrief(selectedCarPath, selectedTrackName, {
           baselineSessionId,
           mode: modeOvr,
@@ -216,7 +218,7 @@ export function LeanEngineerView({
         if (!signal?.aborted) setLoadingBrief(false);
       }
     },
-    [selectedCarPath, selectedTrackName, baselineSessionId]
+    [selectedCarPath, selectedTrackName, baselineSessionId, rulesRefreshTick]
   );
 
   useEffect(() => {
@@ -230,6 +232,7 @@ export function LeanEngineerView({
     if (!selectedCarPath || !selectedTrackName) return;
     const ctrl = new AbortController();
     setTwinLoading(true);
+    void rulesRefreshTick;
     fetchCarTwinSummary(selectedCarPath, selectedTrackName, baselineSessionId, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return;
@@ -259,7 +262,7 @@ export function LeanEngineerView({
         if (!ctrl.signal.aborted) setTwinLoading(false);
       });
     return () => ctrl.abort();
-  }, [selectedCarPath, selectedTrackName, baselineSessionId]);
+  }, [selectedCarPath, selectedTrackName, baselineSessionId, rulesRefreshTick]);
 
   // Simulate Setup Pad live whenever draftKnobs change
   useEffect(() => {
@@ -494,7 +497,7 @@ export function LeanEngineerView({
           </label>
         </div>
 
-        {/* 3 Clean Engineer Sub-Tabs */}
+        {/* 4 Clean Engineer Sub-Tabs */}
         <div className="mode-toggle" role="tablist" aria-label="Engineer Workspace Views">
           <button
             type="button"
@@ -522,6 +525,18 @@ export function LeanEngineerView({
             onClick={() => setSubTab("plan")}
           >
             <FlaskConical size={14} /> Test Plan
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "tech"}
+            className={`mode-btn ${subTab === "tech" ? "active" : ""}`}
+            onClick={() => setSubTab("tech")}
+          >
+            <ShieldCheck size={14} /> Tech Limits
+            {brief?.tech_rules_summary && brief.tech_rules_summary.total_active_count > 0
+              ? ` (${brief.tech_rules_summary.total_active_count})`
+              : ""}
           </button>
         </div>
       </section>
@@ -760,32 +775,178 @@ export function LeanEngineerView({
                 <h3 className="card-title" style={{ margin: 0, fontSize: "0.98rem" }}>
                   <Route size={16} /> Cross-Track Playbook ({brief.track_display_name})
                 </h3>
-                <span className="badge badge-neutral num" style={{ fontSize: "0.7rem" }}>
-                  {brief.cross_track_playbook.current_track_signature.turn_count ?? "—"} turns ·{" "}
-                  {brief.cross_track_playbook.current_track_signature.gear_character ?? ""}
-                </span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem" }}>
+                  {brief.cross_track_playbook.current_track_signature.track_class_label && (
+                    <span className="badge badge-blue" style={{ fontSize: "0.7rem" }}>
+                      {brief.cross_track_playbook.current_track_signature.track_class_label}
+                    </span>
+                  )}
+                  <span className="badge badge-neutral num" style={{ fontSize: "0.7rem" }}>
+                    {formatTrackDist(brief.cross_track_playbook.current_track_signature.track_length_km, units)} ·{" "}
+                    {brief.cross_track_playbook.current_track_signature.turn_count ?? "—"} turns ·{" "}
+                    {brief.cross_track_playbook.current_track_signature.corner_symmetry_pct != null
+                      ? `${brief.cross_track_playbook.current_track_signature.corner_symmetry_pct.toFixed(0)}% sym`
+                      : ""}
+                  </span>
+                </div>
               </div>
 
-              {brief.cross_track_playbook.matches.length === 0 ? (
-                <p style={{ margin: 0, color: "var(--text-muted)", fontSize: "0.84rem" }}>
-                  Drive this car at a second track to build your cross-track playbook (turns, min/max speeds, and proven balance gains).
-                </p>
-              ) : (
+              {brief.cross_track_playbook.sparse_notice && (
+                <div className="alert-box alert-amber" style={{ margin: "0 0 0.65rem", fontSize: "0.8rem" }}>
+                  {brief.cross_track_playbook.sparse_notice}
+                </div>
+              )}
+
+              {brief.cross_track_playbook.matches.length > 0 && (
                 <div className="lean-playbook-list">
                   {brief.cross_track_playbook.matches.map((m) => (
                     <div key={m.track_name} className="lean-playbook-row">
                       <div className="lean-playbook-top">
-                        <strong>{m.track_display_name}</strong>
-                        <span className="badge badge-blue num">{m.similarity_pct.toFixed(0)}% match</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
+                          <strong>{m.track_display_name}</strong>
+                          {m.track_class_label && (
+                            <span className="badge badge-neutral" style={{ fontSize: "0.66rem" }}>
+                              {m.track_class_label}
+                            </span>
+                          )}
+                        </div>
+                        <span className="badge badge-green num">{m.similarity_pct.toFixed(0)}% match</span>
                       </div>
                       <div className="lean-playbook-meta num">
-                        {m.turn_count} turns · {m.min_speed_mph.toFixed(0)}–{m.max_speed_mph.toFixed(0)} mph ·{" "}
-                        {m.full_throttle_pct.toFixed(0)}% WOT · {m.gear_character}
+                        {formatTrackDist(m.track_length_km, units)} · {m.turn_count} turns ·{" "}
+                        {formatSpeedKph(m.min_speed_mph * 1.60934, units, { decimals: 0 })}–
+                        {formatSpeedKph(m.max_speed_mph * 1.60934, units, { decimals: 0 })} ·{" "}
+                        {m.full_throttle_pct.toFixed(0)}% WOT ·{" "}
+                        {m.surface_roughness_pct != null ? `${m.surface_roughness_pct.toFixed(0)}% HS bumps` : ""}
                       </div>
+                      {m.match_reasons.length > 0 && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "0.3rem", marginTop: "0.28rem" }}>
+                          {m.match_reasons.map((r) => (
+                            <span key={r} className="badge badge-neutral" style={{ fontSize: "0.66rem" }}>
+                              {r}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <div className="lean-playbook-note">{m.proven_takeaways[0]}</div>
+
+                      {m.philosophy_compare && (
+                        <div className="playbook-phil-grid num">
+                          <div className="playbook-phil-head">
+                            <span>Metric</span>
+                            <span>This Track</span>
+                            <span>{m.track_display_name} Best</span>
+                          </div>
+                          <div className="playbook-phil-row">
+                            <span>Cross Weight</span>
+                            <span>{m.philosophy_compare.current.cross_weight_pct?.toFixed(1) ?? "—"}%</span>
+                            <span>{m.philosophy_compare.sister.cross_weight_pct?.toFixed(1) ?? "—"}%</span>
+                          </div>
+                          <div className="playbook-phil-row">
+                            <span>F / R Springs</span>
+                            <span>
+                              {m.philosophy_compare.current.front_spring_avg_n_mm != null
+                                ? formatSetupParam(m.philosophy_compare.current.front_spring_avg_n_mm, "N/mm", 1, units)
+                                : "—"}{" "}
+                              /{" "}
+                              {m.philosophy_compare.current.rear_spring_avg_n_mm != null
+                                ? formatSetupParam(m.philosophy_compare.current.rear_spring_avg_n_mm, "N/mm", 1, units)
+                                : "—"}
+                            </span>
+                            <span>
+                              {m.philosophy_compare.sister.front_spring_avg_n_mm != null
+                                ? formatSetupParam(m.philosophy_compare.sister.front_spring_avg_n_mm, "N/mm", 1, units)
+                                : "—"}{" "}
+                              /{" "}
+                              {m.philosophy_compare.sister.rear_spring_avg_n_mm != null
+                                ? formatSetupParam(m.philosophy_compare.sister.rear_spring_avg_n_mm, "N/mm", 1, units)
+                                : "—"}
+                            </span>
+                          </div>
+                          <div className="playbook-phil-row">
+                            <span>F / R ARB Arm</span>
+                            <span>
+                              P{m.philosophy_compare.current.front_arb_arm ?? "—"} / P
+                              {m.philosophy_compare.current.rear_arb_arm ?? "—"}
+                            </span>
+                            <span>
+                              P{m.philosophy_compare.sister.front_arb_arm ?? "—"} / P
+                              {m.philosophy_compare.sister.rear_arb_arm ?? "—"}
+                            </span>
+                          </div>
+                          <div className="playbook-phil-row">
+                            <span>HS Front / Rake</span>
+                            <span>
+                              {m.philosophy_compare.current.hs_front_rh_mm != null
+                                ? formatLengthMm(m.philosophy_compare.current.hs_front_rh_mm, units)
+                                : "—"}{" "}
+                              /{" "}
+                              {m.philosophy_compare.current.hs_rake_mm != null
+                                ? formatLengthMm(m.philosophy_compare.current.hs_rake_mm, units, { signed: true })
+                                : "—"}
+                            </span>
+                            <span>
+                              {m.philosophy_compare.sister.hs_front_rh_mm != null
+                                ? formatLengthMm(m.philosophy_compare.sister.hs_front_rh_mm, units)
+                                : "—"}{" "}
+                              /{" "}
+                              {m.philosophy_compare.sister.hs_rake_mm != null
+                                ? formatLengthMm(m.philosophy_compare.sister.hs_rake_mm, units, { signed: true })
+                                : "—"}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {m.seed_changes && m.seed_changes.length > 0 && m.seed_target_knobs && (
+                        <div className="playbook-seed-bar">
+                          <div className="num" style={{ fontSize: "0.73rem", color: "var(--text-secondary)" }}>
+                            Suggested 1-step direction:{" "}
+                            {m.seed_changes
+                              .map((ch) => `${ch.label} ${formatChangeVal(ch.from_val, ch.unit, units)} → ${formatChangeVal(ch.to_val, ch.unit, units)}`)
+                              .join(" · ")}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() =>
+                              handleOpenKnobsInPad(
+                                m.seed_target_knobs!,
+                                `${m.track_display_name} Sister Direction`,
+                                [`${m.similarity_pct.toFixed(0)}% ${m.track_class_label || ""} match`, m.proven_takeaways[0] || ""]
+                              )
+                            }
+                          >
+                            Seed Direction in Setup Pad <ArrowRight size={12} />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
+              )}
+
+              {brief.cross_track_playbook.other_tracks && brief.cross_track_playbook.other_tracks.length > 0 && (
+                <details style={{ marginTop: "0.65rem" }}>
+                  <summary style={{ cursor: "pointer", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                    Show all other tracks ({brief.cross_track_playbook.other_tracks.length} below 65% or different class)
+                  </summary>
+                  <div className="playbook-others-list">
+                    {brief.cross_track_playbook.other_tracks.map((o) => (
+                      <div key={o.track_name} className="playbook-other-row num">
+                        <div>
+                          <strong>{o.track_display_name}</strong>{" "}
+                          <span style={{ color: "var(--text-muted)" }}>
+                            ({o.track_class_label} · {formatTrackDist(o.track_length_km, units)})
+                          </span>
+                        </div>
+                        <span className={`badge ${o.same_class ? "badge-amber" : "badge-neutral"}`}>
+                          {o.similarity_pct.toFixed(0)}% {o.same_class ? "same class" : "diff class"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </details>
               )}
             </section>
 
@@ -1037,32 +1198,21 @@ export function LeanEngineerView({
               </p>
             </section>
           )}
-
-          {/* Collapsible Tech Limits Editor */}
-          <details className="card eng-details">
-            <summary className="eng-summary" style={{ cursor: "pointer", fontWeight: 600 }}>
-              Tech Inspection Limits &amp; Minimum Heights (Edit Rules for {brief.car_name})
-            </summary>
-            <div style={{ paddingTop: "0.75rem" }}>
-              <DoeLabView
-                context={context}
-                units={units}
-                theme={theme}
-                fontScale={fontScale}
-                highContrast={highContrast}
-                syncing={syncing}
-                onSyncNow={onSyncNow}
-                onUploadFile={onUploadFile}
-                embeddedSection="tech_runs"
-                selectedCarPathOverride={activeCar?.car_path}
-                selectedTrackNameOverride={selectedTrackName}
-                onLoadInDesigner={(targetKnobs, baseId, label, summaryLines) =>
-                  handleOpenKnobsInPad(targetKnobs, label || "Tech Rule Setup", summaryLines || [], baseId)
-                }
-              />
-            </div>
-          </details>
         </div>
+      )}
+
+      {/* SUB-TAB 4: DEDICATED TECH LIMITS & HARD GARAGE BOUNDS */}
+      {subTab === "tech" && (
+        <TechLimitsPanel
+          carPath={selectedCarPath}
+          carName={brief?.car_name || activeCar?.car_name || selectedCarPath}
+          trackName={selectedTrackName}
+          trackDisplayName={brief?.track_display_name || selectedTrackName}
+          knobSpecs={twinSummary?.knob_specs ?? {}}
+          baselineKnobs={twinSummary?.baseline_knobs ?? {}}
+          units={units}
+          onRulesSaved={() => setRulesRefreshTick((t) => t + 1)}
+        />
       )}
     </div>
   );

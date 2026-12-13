@@ -21,6 +21,7 @@ from app.db import (
 from app.physics.car_twin import (
     EngineeringSimulateRequest,
     _decorate_knob_specs,
+    _extract_cross_weight_enhanced,
     simulate_car_twin_setup,
 )
 from app.physics.doe_optimizer import (
@@ -158,18 +159,19 @@ def _diagnose_spin_abort(sess: dict[str, Any], laps: list[dict[str, Any]], db_pa
     }
 
 
-def _count_lap_turns(profile: dict[str, Any]) -> int:
-    """Count distinct turning complexes on a single lap profile."""
+def _extract_turn_min_speeds(profile: dict[str, Any]) -> list[float]:
+    """Extract minimum speed (mph) inside each distinct turning complex on a lap."""
     ay = np.asarray(profile.get("lat_accel_mps2") or [], dtype=np.float64)
     yr = np.asarray(profile.get("yaw_rate_rad_s") or [], dtype=np.float64)
     st = np.asarray(profile.get("steer_rad") or [], dtype=np.float64)
+    spd = np.asarray(profile.get("speed_mps") or [], dtype=np.float64)
     if ay.size < 20 or yr.size != ay.size or st.size != ay.size:
-        return 0
+        return []
     mask = (np.abs(st) > 0.14) & (np.abs(yr) > 0.08) & (np.abs(ay) > 3.5)
     idx = np.where(mask)[0]
     if idx.size == 0:
-        return 0
-    turns = 0
+        return []
+    segments: list[tuple[int, int]] = []
     start = int(idx[0])
     prev = int(idx[0])
     for raw_i in idx[1:]:
@@ -178,22 +180,89 @@ def _count_lap_turns(profile: dict[str, Any]) -> int:
             prev = cur
         else:
             if prev - start >= 6:
-                turns += 1
+                segments.append((start, prev))
             start = cur
             prev = cur
     if prev - start >= 6:
-        turns += 1
-    return max(1, turns) if idx.size >= 10 else turns
+        segments.append((start, prev))
+    if not segments and idx.size >= 10:
+        segments.append((int(idx[0]), int(idx[-1])))
+    if spd.size != ay.size:
+        return [0.0 for _ in segments]
+    out: list[float] = []
+    for s_i, e_i in segments:
+        seg_spd = spd[s_i : e_i + 1] * _MPS_TO_MPH
+        valid = seg_spd[seg_spd > 8.0]
+        out.append(float(np.min(valid)) if valid.size > 0 else 0.0)
+    return out
 
 
-def _build_track_signature(sess: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    """Compute cross-track telemetry signature: turn count, min/max speed, gear/RPM character & demands."""
+def _count_lap_turns(profile: dict[str, Any]) -> int:
+    """Count distinct turning complexes on a single lap profile."""
+    return len(_extract_turn_min_speeds(profile))
+
+
+def _classify_playbook_track_class(
+    sig: dict[str, Any],
+    track_name: str = "",
+    car_path: str = "",
+) -> tuple[str, str]:
+    """Hard-gate track classes so 2.5-mile tracks never cross into short-oval playbooks."""
+    cp = (car_path or "").lower()
+    tn = (track_name or "").lower()
+    if any(tok in cp or tok in tn for tok in ("dirt", "latemodel", "sprint", "midget", "umpmod")):
+        return "dirt_oval", "Dirt Oval"
+    if float(sig.get("left_turn_share", 1.0)) < 0.85:
+        return "road_course", "Road Course"
+    tlen = float(sig.get("track_length_km") or 0.0)
+    wot = float(sig.get("full_throttle_pct") or 0.0)
+    brk = float(sig.get("heavy_braking_pct") or 0.0)
+    sp_drop = float(sig.get("speed_drop_pct") or 0.0)
+    if (tlen >= 3.5 and wot >= 94.0 and brk <= 1.0) or (tlen <= 0.0 and wot >= 97.0 and sp_drop <= 3.0):
+        return "superspeedway", "Superspeedway"
+    if tlen >= 3.0:
+        return "big_speedway", "Big / 2+ Mile Speedway"
+    if 0.0 < tlen <= 1.85:
+        return "short_oval", "Short / 1-Mile Oval"
+    return "intermediate_oval", "1.5-Mile Intermediate"
+
+
+def _build_track_signature(
+    sess: dict[str, Any],
+    profile: dict[str, Any],
+    car_path: str = "",
+) -> dict[str, Any]:
+    """Compute cross-track telemetry signature: class, length, symmetry, speeds, gear & surface roughness."""
     fp = compute_track_fingerprint(profile, track_length_km=sess.get("track_length_km"))
     spd_mps = np.asarray(profile.get("speed_mps") or [], dtype=np.float64)
     valid_spd = spd_mps[spd_mps > 5.0] * _MPS_TO_MPH
     min_mph = round(float(np.min(valid_spd)), 1) if valid_spd.size > 0 else 0.0
     max_mph = round(float(np.max(valid_spd)), 1) if valid_spd.size > 0 else 0.0
-    turn_count = _count_lap_turns(profile)
+    speed_drop_pct = round(((max_mph - min_mph) / max(max_mph, 1.0)) * 100.0, 1)
+
+    turn_mins = _extract_turn_min_speeds(profile)
+    turn_count = len(turn_mins)
+    if len(turn_mins) >= 2:
+        sym = max(0.0, min(100.0, 100.0 - (max(turn_mins) - min(turn_mins)) * 2.0))
+        corner_symmetry_pct = round(sym, 1)
+    else:
+        corner_symmetry_pct = 100.0
+
+    yr = np.asarray(profile.get("yaw_rate_rad_s") or [], dtype=np.float64)
+    yr_turn = np.abs(yr) > 0.05
+    left_turn_share = round(float(np.mean(yr[yr_turn] > 0.0)), 3) if np.any(yr_turn) else 1.0
+
+    thr = np.asarray(profile.get("throttle") or [], dtype=np.float64)
+    off_throttle_pct = round(float(np.mean(thr < 0.25) * 100.0), 1) if thr.size > 0 else 0.0
+
+    sh = compute_lap_shock_histograms_from_profile(profile)
+    if sh and isinstance(sh.get("corners"), dict) and sh["corners"]:
+        surface_roughness_pct = round(
+            float(np.mean([float(c.get("total_hi_pct") or 0.0) for c in sh["corners"].values()])),
+            1,
+        )
+    else:
+        surface_roughness_pct = round(min(60.0, float(fp.get("curb_bump_severity") or 0.0) * 1.4), 1)
 
     gear_arr = np.asarray(profile.get("gear") or [], dtype=np.float64)
     if gear_arr.size >= 10 and np.any(gear_arr > 0):
@@ -210,44 +279,157 @@ def _build_track_signature(sess: dict[str, Any], profile: dict[str, Any]) -> dic
         else:
             gear_char = "Wide gear spread (heavy braking -> traction)"
 
-    return {
+    sig: dict[str, Any] = {
         **fp,
         "turn_count": turn_count,
         "min_speed_mph": min_mph,
         "max_speed_mph": max_mph,
+        "speed_drop_pct": speed_drop_pct,
+        "off_throttle_pct": off_throttle_pct,
+        "corner_symmetry_pct": corner_symmetry_pct,
+        "surface_roughness_pct": surface_roughness_pct,
+        "left_turn_share": left_turn_share,
         "gear_character": gear_char,
     }
+    t_cls, t_cls_label = _classify_playbook_track_class(
+        sig,
+        track_name=str(sess.get("track_name") or ""),
+        car_path=car_path or str(sess.get("car_path") or ""),
+    )
+    sig["track_class"] = t_cls
+    sig["track_class_label"] = t_cls_label
+    return sig
 
 
-def _score_cross_track_similarity(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> tuple[float, list[str]]:
-    """Compare two tracks by turn count, min/max speed, full-throttle %, braking %, and peak G."""
+def _score_cross_track_similarity(
+    sig_a: dict[str, Any],
+    sig_b: dict[str, Any],
+) -> tuple[float, bool, list[str]]:
+    """Hard-gate by track class first, then score % match across length, speed drop, symmetry, and bumps."""
+    cls_a = str(sig_a.get("track_class") or "intermediate_oval")
+    cls_b = str(sig_b.get("track_class") or "intermediate_oval")
+    same_class = cls_a == cls_b
+    len_scale = 0.75 if cls_a in ("short_oval", "intermediate_oval", "dirt_oval") else 1.5
+
     checks = (
-        ("turn_count", 4.0, 1.4),
-        ("min_speed_mph", 40.0, 1.5),
-        ("max_speed_mph", 45.0, 1.2),
-        ("full_throttle_pct", 35.0, 1.1),
-        ("heavy_braking_pct", 18.0, 1.2),
-        ("peak_lat_g", 0.7, 0.9),
+        ("track_length_km", len_scale, 2.0),
+        ("min_speed_mph", 35.0, 1.6),
+        ("max_speed_mph", 35.0, 1.2),
+        ("speed_drop_pct", 20.0, 1.5),
+        ("full_throttle_pct", 30.0, 1.4),
+        ("heavy_braking_pct", 16.0, 1.4),
+        ("off_throttle_pct", 22.0, 1.1),
+        ("corner_symmetry_pct", 35.0, 1.0),
+        ("surface_roughness_pct", 22.0, 1.1),
+        ("turn_count", 3.0, 0.9),
     )
     w_sq = 0.0
     w_sum = 0.0
     for key, scale, wt in checks:
-        d = min(1.5, abs(float(sig_a.get(key, 0.0)) - float(sig_b.get(key, 0.0))) / scale)
+        d = min(1.6, abs(float(sig_a.get(key, 0.0)) - float(sig_b.get(key, 0.0))) / scale)
         w_sq += wt * (d ** 2)
         w_sum += wt
     rms = math.sqrt(w_sq / max(w_sum, 1e-6))
-    sim = round(max(5.0, min(99.0, 100.0 * math.exp(-1.35 * rms))), 1)
+    raw_sim = max(10.0, min(99.0, 100.0 * math.exp(-0.95 * rms)))
 
     reasons: list[str] = []
-    if abs(int(sig_a.get("turn_count", 0)) - int(sig_b.get("turn_count", 0))) <= 1:
-        reasons.append(f"{sig_b.get('turn_count')} turning zones")
+    if not same_class:
+        capped = round(min(45.0, raw_sim * 0.65), 1)
+        reasons.append(f"Different class ({sig_b.get('track_class_label')})")
+        return capped, False, reasons
+
+    sim = round(raw_sim, 1)
+    if abs(float(sig_a.get("track_length_km", 0.0)) - float(sig_b.get("track_length_km", 0.0))) <= 0.45:
+        reasons.append(f"Similar length ({float(sig_b.get('track_length_km') or 0.0):.2f} km)")
     if abs(float(sig_a.get("min_speed_mph", 0.0)) - float(sig_b.get("min_speed_mph", 0.0))) <= 18.0:
-        reasons.append(f"similar {sig_b.get('min_speed_mph'):.0f} mph apex speed")
-    if abs(float(sig_a.get("max_speed_mph", 0.0)) - float(sig_b.get("max_speed_mph", 0.0))) <= 20.0:
-        reasons.append(f"similar {sig_b.get('max_speed_mph'):.0f} mph top speed")
-    if abs(float(sig_a.get("full_throttle_pct", 0.0)) - float(sig_b.get("full_throttle_pct", 0.0))) <= 12.0:
-        reasons.append(f"{sig_b.get('full_throttle_pct'):.0f}% WOT character")
-    return sim, reasons[:3]
+        reasons.append(f"Similar {sig_b.get('min_speed_mph'):.0f} mph apex")
+    if abs(float(sig_a.get("speed_drop_pct", 0.0)) - float(sig_b.get("speed_drop_pct", 0.0))) <= 12.0:
+        reasons.append(f"{sig_b.get('speed_drop_pct'):.0f}% speed drop")
+    if abs(float(sig_a.get("surface_roughness_pct", 0.0)) - float(sig_b.get("surface_roughness_pct", 0.0))) <= 12.0:
+        reasons.append(f"{sig_b.get('surface_roughness_pct'):.0f}% HS bump character")
+    if not reasons:
+        reasons.append(f"Same class ({sig_b.get('track_class_label')})")
+    return sim, True, reasons[:3]
+
+
+def _extract_philosophy_snapshot(
+    sess: dict[str, Any],
+    lap_row: dict[str, Any] | None,
+    kv: dict[str, float],
+) -> dict[str, Any]:
+    """Summarize setup philosophy (weights, springs, ARBs, dynamic RH/rake, LS shocks) for comparison."""
+    static = _extract_cross_weight_enhanced(sess.get("raw_car_setup"))
+
+    def _avg_keys(*pats: str) -> float | None:
+        vals = [float(kv[k]) for k in kv if any(p.lower() in k.lower() for p in pats)]
+        return round(float(np.mean(vals)), 1) if vals else None
+
+    hs_lf = (lap_row or {}).get("hs_avg_lf_mm", sess.get("hs_avg_lf_mm"))
+    hs_rf = (lap_row or {}).get("hs_avg_rf_mm", sess.get("hs_avg_rf_mm"))
+    hs_lr = (lap_row or {}).get("hs_avg_lr_mm", sess.get("hs_avg_lr_mm"))
+    hs_rr = (lap_row or {}).get("hs_avg_rr_mm", sess.get("hs_avg_rr_mm"))
+    hs_f = round(0.5 * (float(hs_lf) + float(hs_rf)), 1) if hs_lf is not None and hs_rf is not None else None
+    hs_r = round(0.5 * (float(hs_lr) + float(hs_rr)), 1) if hs_lr is not None and hs_rr is not None else None
+    hs_rake = round(hs_r - hs_f, 1) if hs_f is not None and hs_r is not None else None
+
+    return {
+        "setup_name": sess.get("setup_name") or sess.get("file_name"),
+        "cross_weight_pct": round(float(static["cross_weight_pct"]), 2) if "cross_weight_pct" in static else None,
+        "front_spring_avg_n_mm": _avg_keys("LeftFront.SpringRate", "RightFront.SpringRate", "lf_spring", "rf_spring"),
+        "rear_spring_avg_n_mm": _avg_keys("LeftRear.SpringRate", "RightRear.SpringRate", "lr_spring", "rr_spring"),
+        "front_arb_arm": _avg_keys("FrontArb.ArbArm", "Front.ArbArm"),
+        "rear_arb_arm": _avg_keys("Rear.ArbArm", "RearArb.ArbArm"),
+        "hs_front_rh_mm": hs_f,
+        "hs_rear_rh_mm": hs_r,
+        "hs_rake_mm": hs_rake,
+        "front_ls_reb_avg": _avg_keys("LeftFront.LsRebound", "RightFront.LsRebound", "LeftFront.LsRbdDamping", "RightFront.LsRbdDamping"),
+        "front_ls_comp_avg": _avg_keys("LeftFront.LsCompression", "RightFront.LsCompression", "LeftFront.LsCompDamping", "RightFront.LsCompDamping"),
+        "rear_ls_reb_avg": _avg_keys("LeftRear.LsRebound", "RightRear.LsRebound", "LeftRear.LsRbdDamping", "RightRear.LsRbdDamping"),
+        "rear_ls_comp_avg": _avg_keys("LeftRear.LsCompression", "RightRear.LsCompression", "LeftRear.LsCompDamping", "RightRear.LsCompDamping"),
+    }
+
+
+def _build_sister_seed_move(
+    *,
+    car_path: str,
+    baseline_session_id: int,
+    base_kv: dict[str, float],
+    sis_kv: dict[str, float],
+    knob_specs: dict[str, dict[str, Any]],
+    db_path: Any,
+) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, Any]]:
+    """Build a bounded, Tech-Rule-clamped 1-step directional seed toward a strong sister track's best balance."""
+    priority_knobs = (
+        "Chassis.FrontArb.ArbArm",
+        "Chassis.Rear.ArbArm",
+        "Chassis.RightFront.SpringRate",
+        "Chassis.RightRear.SpringRate",
+        "Chassis.LeftFront.LsRebound",
+        "Chassis.RightFront.LsRebound",
+    )
+    seed_deltas: dict[str, float] = {}
+    for k in priority_knobs:
+        if k not in base_kv or k not in sis_kv or k not in knob_specs:
+            continue
+        diff = float(sis_kv[k]) - float(base_kv[k])
+        step = float(knob_specs[k].get("step") or 1.0)
+        if abs(diff) < step * 0.5:
+            continue
+        nudge = step if diff > 0 else -step
+        if _can_step(k, nudge, base_kv, knob_specs):
+            seed_deltas[k] = nudge
+        if len(seed_deltas) >= 3:
+            break
+    if not seed_deltas:
+        return [], dict(base_kv), {}
+    return _simulate_candidate_move(
+        car_path=car_path,
+        baseline_session_id=baseline_session_id,
+        base_kv=base_kv,
+        knob_specs=knob_specs,
+        candidate_deltas=seed_deltas,
+        db_path=db_path,
+    )
 
 
 def _resolve_knob_key(knob_keys: set[str], corner: str, role: str) -> str | None:
@@ -269,6 +451,14 @@ def _pick_best_knob(knob_keys: set[str], *candidates: str) -> str | None:
             if pl in k.lower():
                 return k
     return None
+
+
+def _rh_knob_sign(key: str | None) -> float:
+    """Return +1 when increasing knob raises RH, or -1 for ShockCollarOffset/SpringPerchOffset where + drops RH."""
+    kl = (key or "").lower()
+    if "shockcollaroffset" in kl or "springperchoffset" in kl:
+        return -1.0
+    return 1.0
 
 
 def _snap_knob(val: float, spec: dict[str, Any], base_val: float | None = None) -> float:
@@ -808,22 +998,43 @@ def build_lean_engineer_brief(
         default=None,
     )
 
+    uses_collar = any("shockcollar" in k.lower() or "perch" in k.lower() for k in knob_keys)
     aero_verdict = "Platform attitude is stable without excessive floor contact."
     if bottoming_pct >= 2.5 or (min_f_rh is not None and min_f_rh <= 0.8):
-        aero_verdict = (
-            f"Front platform is touching the track ({bottoming_pct:.1f}% bottoming, min front {min_f_rh:.1f} mm). "
-            "Raise front perch / add bump stop gap slightly so splitter doesn't stall mid-corner."
-        )
+        if uses_collar:
+            aero_verdict = (
+                f"Front platform is touching the track ({bottoming_pct:.1f}% bottoming, min front {min_f_rh:.1f} mm). "
+                "Decrease front Shock Collar Offset (lower perch number) 1–2 clicks to raise the nose off the track."
+            )
+        else:
+            aero_verdict = (
+                f"Front platform is touching the track ({bottoming_pct:.1f}% bottoming, min front {min_f_rh:.1f} mm). "
+                "Raise front ride height / add bump stop gap slightly so splitter doesn't stall mid-corner."
+            )
     elif hs_f is not None and hs_f >= 22.0:
-        aero_verdict = (
-            f"Dynamic front ride height averages {hs_f:.1f} mm at speed ({hs_rake:+.1f} mm rake). "
-            "Lowering front perch 1–2 clicks toward 16–20 mm adds front downforce & cuts drag."
-        )
+        if uses_collar:
+            aero_verdict = (
+                f"Dynamic front ride height averages {hs_f:.1f} mm at speed ({hs_rake:+.1f} mm rake). "
+                "Increasing front Shock Collar Offset (+1–2 clicks) drops dynamic front height toward 16–20 mm for more front aero & less drag."
+            )
+        else:
+            aero_verdict = (
+                f"Dynamic front ride height averages {hs_f:.1f} mm at speed ({hs_rake:+.1f} mm rake). "
+                "Lowering front ride height 1–2 clicks toward 16–20 mm adds front downforce & cuts drag."
+            )
 
     cur_sig = (
-        _build_track_signature(baseline_sess, best_profile)
+        _build_track_signature(baseline_sess, best_profile, car_path=car_path)
         if best_profile and best_profile.get("speed_mps")
-        else {"track_length_km": baseline_sess.get("track_length_km") or 0.0, "turn_count": 0}
+        else {
+            "track_length_km": baseline_sess.get("track_length_km") or 0.0,
+            "turn_count": 0,
+            "track_class": "intermediate_oval",
+            "track_class_label": "1.5-Mile Intermediate",
+            "corner_symmetry_pct": 100.0,
+            "speed_drop_pct": 0.0,
+            "surface_roughness_pct": 0.0,
+        }
     )
 
     aero_targets = {
@@ -898,8 +1109,10 @@ def build_lean_engineer_brief(
             mech_deltas[k_f_arb] = -f_arb_step
         elif _can_step(k_rr_spr, rr_step, base_kv, knob_specs):
             mech_deltas[k_rr_spr] = rr_step
-        elif k_cw and "ShockCollar" in k_cw and _can_step(k_cw, -cw_step, base_kv, knob_specs):
-            mech_deltas[k_cw] = -cw_step
+        elif k_cw and "ShockCollar" in k_cw:
+            cw_drop = -cw_step * _rh_knob_sign(k_cw)
+            if _can_step(k_cw, cw_drop, base_kv, knob_specs):
+                mech_deltas[k_cw] = cw_drop
         mech_feel = "Front bites apex with ~2-4° less wheel, so throttle pickup stays calmer."
     elif handling_chain["pattern"] == "loose_exit":
         mech_title = "Calm Exit Snap on Throttle Pickup"
@@ -926,10 +1139,11 @@ def build_lean_engineer_brief(
         k_rf_col = _pick_best_knob(knob_keys, "RightFront.ShockCollarOffset", "LeftFront.ShockCollarOffset")
         bias_step = float((knob_specs.get(k_bias or "") or {}).get("step") or 0.5)
         col_step = float((knob_specs.get(k_rf_col or "") or {}).get("step") or _NEXTGEN_PERCH_STEP_MM)
+        rf_drop = -col_step * _rh_knob_sign(k_rf_col)
         if _can_step(k_bias, -bias_step, base_kv, knob_specs):
             mech_deltas[k_bias] = -bias_step
-        if _can_step(k_rf_col, -col_step, base_kv, knob_specs):
-            mech_deltas[k_rf_col] = -col_step
+        if _can_step(k_rf_col, rf_drop, base_kv, knob_specs):
+            mech_deltas[k_rf_col] = rf_drop
         mech_feel = "Rear rotates cleaner during trail braking into the corner."
 
     if mech_deltas:
@@ -965,17 +1179,21 @@ def build_lean_engineer_brief(
     if bottoming_pct >= 2.5 or (min_f_rh is not None and min_f_rh <= 0.8):
         aero_title = "Lift Front Platform Off Floor"
         step_mm = float((knob_specs.get(k_lf_col or "") or {}).get("step") or _NEXTGEN_PERCH_STEP_MM)
-        if _can_step(k_lf_col, step_mm * 2.0, base_kv, knob_specs):
-            aero_deltas[k_lf_col] = step_mm * 2.0
-        if _can_step(k_rf_col, step_mm * 2.0, base_kv, knob_specs):
-            aero_deltas[k_rf_col] = step_mm * 2.0
+        lift_lf = step_mm * 2.0 * _rh_knob_sign(k_lf_col)
+        lift_rf = step_mm * 2.0 * _rh_knob_sign(k_rf_col)
+        if _can_step(k_lf_col, lift_lf, base_kv, knob_specs):
+            aero_deltas[k_lf_col] = lift_lf
+        if _can_step(k_rf_col, lift_rf, base_kv, knob_specs):
+            aero_deltas[k_rf_col] = lift_rf
     elif hs_f is not None and hs_f >= 18.0:
         step_mm = float((knob_specs.get(k_lf_col or "") or {}).get("step") or _NEXTGEN_PERCH_STEP_MM)
-        drop_mm = -step_mm * (2.0 if active_mode == "qualifying" else 1.0)
-        if _can_step(k_lf_col, drop_mm, base_kv, knob_specs):
-            aero_deltas[k_lf_col] = drop_mm
-        if _can_step(k_rf_col, drop_mm, base_kv, knob_specs):
-            aero_deltas[k_rf_col] = drop_mm
+        mult = 2.0 if active_mode == "qualifying" else 1.0
+        drop_lf = -step_mm * mult * _rh_knob_sign(k_lf_col)
+        drop_rf = -step_mm * mult * _rh_knob_sign(k_rf_col)
+        if _can_step(k_lf_col, drop_lf, base_kv, knob_specs):
+            aero_deltas[k_lf_col] = drop_lf
+        if _can_step(k_rf_col, drop_rf, base_kv, knob_specs):
+            aero_deltas[k_rf_col] = drop_rf
     elif k_wing and active_mode == "qualifying":
         w_step = -float((knob_specs.get(k_wing) or {}).get("step") or 1.0)
         if _can_step(k_wing, w_step, base_kv, knob_specs):
@@ -1005,7 +1223,8 @@ def build_lean_engineer_brief(
                 }
             )
 
-    # Cross-Track Playbook: compare other tracks driven in this car
+    # Cross-Track Playbook: strictly same-car, hard class-gated (>= 65% sister threshold)
+    cur_philosophy = _extract_philosophy_snapshot(baseline_sess, best_lap, base_kv)
     other_by_track: dict[str, list[dict[str, Any]]] = {}
     for s in all_car_sessions:
         tn = str(s.get("track_name") or "")
@@ -1014,6 +1233,7 @@ def build_lean_engineer_brief(
         other_by_track.setdefault(tn, []).append(s)
 
     cross_track_matches: list[dict[str, Any]] = []
+    cross_track_others: list[dict[str, Any]] = []
     for o_trk, o_runs in other_by_track.items():
         clean_o = [r for r in o_runs if int(r.get("clean_lap_count") or 0) >= 1 and r.get("best_clean_lap_time_sec") is not None]
         if not clean_o:
@@ -1023,10 +1243,9 @@ def build_lean_engineer_brief(
         o_prof = (o_lap or {}).get("binned_profile") or {}
         if not o_prof or not o_prof.get("speed_mps"):
             continue
-        o_sig = _build_track_signature(fastest_o, o_prof)
-        sim_pct, reasons = _score_cross_track_similarity(cur_sig, o_sig)
+        o_sig = _build_track_signature(fastest_o, o_prof, car_path=car_path)
+        sim_pct, same_class, reasons = _score_cross_track_similarity(cur_sig, o_sig)
 
-        # Compare fastest vs slowest setup at that similar track for proven direction
         o_unique: dict[tuple[tuple[str, float], ...], dict[str, Any]] = {}
         for r in clean_o:
             r_kv = _session_knob_values(r)
@@ -1050,23 +1269,84 @@ def build_lean_engineer_brief(
                 f"({float(fastest_o['best_clean_lap_time_sec']):.3f}s)."
             )
 
-        cross_track_matches.append(
-            {
-                "track_name": o_trk,
-                "track_display_name": fastest_o.get("track_display_name") or o_trk,
-                "similarity_pct": sim_pct,
-                "turn_count": o_sig["turn_count"],
-                "min_speed_mph": o_sig["min_speed_mph"],
-                "max_speed_mph": o_sig["max_speed_mph"],
-                "gear_character": o_sig["gear_character"],
-                "full_throttle_pct": o_sig["full_throttle_pct"],
-                "heavy_braking_pct": o_sig["heavy_braking_pct"],
-                "unique_setups": len(o_unique),
-                "match_reasons": reasons,
-                "proven_takeaways": takeaways,
-            }
-        )
+        is_strong_match = same_class and sim_pct >= 65.0
+        sis_philosophy = None
+        seed_changes: list[dict[str, Any]] = []
+        seed_target_knobs: dict[str, float] = {}
+        seed_verdict: dict[str, Any] = {}
+        if is_strong_match:
+            sis_kv = _session_knob_values(fastest_o)
+            sis_philosophy = _extract_philosophy_snapshot(fastest_o, o_lap, sis_kv)
+            seed_changes, seed_target_knobs, seed_verdict = _build_sister_seed_move(
+                car_path=car_path,
+                baseline_session_id=base_sid,
+                base_kv=base_kv,
+                sis_kv=sis_kv,
+                knob_specs=knob_specs,
+                db_path=resolved_db,
+            )
+
+        row_item = {
+            "track_name": o_trk,
+            "track_display_name": fastest_o.get("track_display_name") or o_trk,
+            "track_class": o_sig["track_class"],
+            "track_class_label": o_sig["track_class_label"],
+            "same_class": same_class,
+            "similarity_pct": sim_pct,
+            "track_length_km": round(float(o_sig.get("track_length_km") or 0.0), 2),
+            "turn_count": o_sig["turn_count"],
+            "corner_symmetry_pct": o_sig["corner_symmetry_pct"],
+            "min_speed_mph": o_sig["min_speed_mph"],
+            "max_speed_mph": o_sig["max_speed_mph"],
+            "speed_drop_pct": o_sig["speed_drop_pct"],
+            "surface_roughness_pct": o_sig["surface_roughness_pct"],
+            "gear_character": o_sig["gear_character"],
+            "full_throttle_pct": o_sig["full_throttle_pct"],
+            "heavy_braking_pct": o_sig["heavy_braking_pct"],
+            "unique_setups": len(o_unique),
+            "match_reasons": reasons,
+            "proven_takeaways": takeaways,
+            "philosophy_compare": (
+                {"current": cur_philosophy, "sister": sis_philosophy}
+                if sis_philosophy is not None
+                else None
+            ),
+            "seed_changes": seed_changes,
+            "seed_target_knobs": seed_target_knobs,
+            "seed_verdict": seed_verdict,
+        }
+        if is_strong_match:
+            cross_track_matches.append(row_item)
+        else:
+            cross_track_others.append(row_item)
+
     cross_track_matches.sort(key=lambda m: -m["similarity_pct"])
+    cross_track_others.sort(key=lambda m: (0 if m["same_class"] else 1, -m["similarity_pct"]))
+
+    sparse_notice: str | None = None
+    if len(cross_track_matches) < 2:
+        cls_lbl = cur_sig.get("track_class_label") or "this class"
+        car_label = str(baseline_sess.get("car_name") or adapter.display_name)
+        if len(cross_track_matches) == 0:
+            sparse_notice = (
+                f"0 strong sister tracks (≥ 65%) found in {cls_lbl} for {car_label}. "
+                f"Drive another {cls_lbl} track to unlock same-class cross-track setup transfers."
+            )
+        else:
+            sparse_notice = (
+                f"Only 1 strong sister track (≥ 65%) found in {cls_lbl} for {car_label}. "
+                f"Drive more {cls_lbl} tracks to expand your playbook."
+            )
+
+    eff_rules = (tech_rules or {}).get("effective") or {}
+    knob_lim_cnt = len(eff_rules.get("knob_limits") or {})
+    out_lim_cnt = len(eff_rules.get("output_limits") or {})
+    tech_rules_summary = {
+        "active_knob_limit_count": knob_lim_cnt,
+        "active_output_limit_count": out_lim_cnt,
+        "total_active_count": knob_lim_cnt + out_lim_cnt,
+        "has_track_override": bool((tech_rules or {}).get("track_override")),
+    }
 
     # Practice vs Race Ecosystem comparison
     by_ctx: dict[str, list[dict[str, Any]]] = {"solo_practice": [], "qualifying": [], "race": []}
@@ -1244,9 +1524,13 @@ def build_lean_engineer_brief(
             "aero_targets": aero_targets,
         },
         "recommended_moves": recommended_moves[:3],
+        "tech_rules_summary": tech_rules_summary,
         "cross_track_playbook": {
             "current_track_signature": cur_sig,
+            "min_match_threshold_pct": 65.0,
+            "sparse_notice": sparse_notice,
             "matches": cross_track_matches[:4],
+            "other_tracks": cross_track_others,
         },
         "practice_vs_race": practice_vs_race,
         "test_plan": test_plan,

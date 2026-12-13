@@ -315,9 +315,23 @@ def test_lean_engineer_dedup_spin_shocks_chain_stint_and_cross_track(tmp_path: P
         track_name="phoenix 2021 oval",
         track_display_name="Phoenix Raceway",
         track_length_km=1.6,
+        rf_spring=640,
         laps_spec=[
             (1, 26.5, True, None, _oval_profile(min_speed_mps=46.0, max_speed_mps=71.0)),
             (2, 26.4, True, None, _oval_profile(min_speed_mps=46.0, max_speed_mps=71.0)),
+        ],
+    )
+    # Track 3 (Pocono-like 2.5-mi big_speedway) -> must NEVER match short oval Iowa!
+    _insert_synthetic_run(
+        db_path,
+        sha="poc_1",
+        setup_name="POC_BASE.sto",
+        track_name="pocono 2020 oval",
+        track_display_name="Pocono Raceway",
+        track_length_km=4.03,
+        laps_spec=[
+            (1, 52.5, True, None, _oval_profile(min_speed_mps=68.0, max_speed_mps=88.0)),
+            (2, 52.4, True, None, _oval_profile(min_speed_mps=68.0, max_speed_mps=88.0)),
         ],
     )
 
@@ -346,11 +360,23 @@ def test_lean_engineer_dedup_spin_shocks_chain_stint_and_cross_track(tmp_path: P
     assert brief["practice_vs_race"]["has_comparison"] is True
     assert brief["practice_vs_race"]["race"]["max_speed_mph"] > brief["practice_vs_race"]["solo_practice"]["max_speed_mph"]
 
-    # Cross-track playbook finds Phoenix with turn_count & min/max speed
-    matches = brief["cross_track_playbook"]["matches"]
+    # Cross-track playbook finds ONLY same-class Phoenix (>=65%) with philosophy compare & seed, NOT 4.03km Pocono!
+    pb = brief["cross_track_playbook"]
+    assert pb["current_track_signature"]["track_class"] == "short_oval"
+    assert pb["sparse_notice"] is not None
+    matches = pb["matches"]
     assert len(matches) == 1
     assert matches[0]["track_name"] == "phoenix 2021 oval"
+    assert matches[0]["same_class"] is True
+    assert matches[0]["similarity_pct"] >= 65.0
     assert matches[0]["turn_count"] == 2
+    assert matches[0]["philosophy_compare"] is not None
+    assert any(ch["key"] == "Chassis.RightFront.SpringRate" for ch in matches[0]["seed_changes"])
+
+    others = pb["other_tracks"]
+    poc = next(o for o in others if o["track_name"] == "pocono 2020 oval")
+    assert poc["same_class"] is False
+    assert poc["similarity_pct"] <= 45.0
 
     # Diagnostic DOE active (<4 unique setups), seeded with LF shocks, not random cold pressure
     assert brief["test_plan"]["mode"] == "diagnostic_seeded"
@@ -409,6 +435,8 @@ def test_lean_engineer_dedup_spin_shocks_chain_stint_and_cross_track(tmp_path: P
     )
     clamped_brief = build_lean_engineer_brief("stockcars chevycamarozl12022", "iowa 2025 oval", db_path=db_path)
     assert clamped_brief is not None
+    assert clamped_brief["tech_rules_summary"]["total_active_count"] == 2
+    assert clamped_brief["tech_rules_summary"]["has_track_override"] is True
     clamped_bal = next((m for m in clamped_brief["recommended_moves"] if m["category"] == "Balance & Stint"), None)
     if clamped_bal is not None:
         for ch in clamped_bal["changes"]:
@@ -420,3 +448,25 @@ def test_lean_engineer_dedup_spin_shocks_chain_stint_and_cross_track(tmp_path: P
     twin_sum = get_car_twin_summary("stockcars chevycamarozl12022", track_name="iowa 2025 oval", db_path=db_path)
     assert twin_sum["knob_specs"]["Chassis.FrontArb.ArbArm"]["min_bound"] == 3.0
     assert twin_sum["knob_specs"]["Chassis.Rear.ArbArm"]["max_bound"] == 5.0
+
+    # Perch sign verification: Next Gen ShockCollarOffset + drops RH, - raises RH.
+    # High HS front RH (>=18 mm, 0% bottoming) must INCREASE ShockCollarOffset to lower front nose.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE laps SET hs_avg_lf_mm = 25.0, hs_avg_rf_mm = 25.0, bottoming_pct = 0.0 WHERE session_id = ?", (s_best,))
+    drop_brief = build_lean_engineer_brief("stockcars chevycamarozl12022", "iowa 2025 oval", db_path=db_path)
+    assert drop_brief is not None
+    aero_drop = next(m for m in drop_brief["recommended_moves"] if m["id"] == "move_aero_platform")
+    for ch in aero_drop["changes"]:
+        if "ShockCollarOffset" in ch["key"]:
+            assert ch["to_val"] > ch["from_val"]
+
+    # When bottoming is high (>=2.5%), Lift Front Platform must DECREASE ShockCollarOffset to raise nose.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE laps SET bottoming_pct = 5.0 WHERE session_id = ?", (s_best,))
+    lift_brief = build_lean_engineer_brief("stockcars chevycamarozl12022", "iowa 2025 oval", db_path=db_path)
+    assert lift_brief is not None
+    aero_lift = next(m for m in lift_brief["recommended_moves"] if m["id"] == "move_aero_platform")
+    assert "Lift Front" in aero_lift["title"]
+    for ch in aero_lift["changes"]:
+        if "ShockCollarOffset" in ch["key"]:
+            assert ch["to_val"] < ch["from_val"]

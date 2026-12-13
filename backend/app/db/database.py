@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,17 @@ from app.parser.ibt_reader import ParsedIBT
 from app.parser.lap_filter import ExtractedLap, deserialize_binned_profile, serialize_binned_profile
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_DEFAULT_DB_PATH = _REPO_ROOT / "data" / "tenths.db"
 CURRENT_TIMING_VERSION = 5
+
+
+def _resolve_default_db_path() -> Path:
+    if getattr(sys, "frozen", False):
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Tenths"
+        return base / "tenths.db"
+    return _REPO_ROOT / "data" / "tenths.db"
+
+
+_DEFAULT_DB_PATH = _resolve_default_db_path()
 
 
 def get_db_path(db_path: str | Path | None = None) -> Path:

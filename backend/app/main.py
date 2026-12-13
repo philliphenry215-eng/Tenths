@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -12,8 +13,12 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import router
 from app.db import init_db
+from app.version import APP_VERSION
 
-_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _FRONTEND_DIST = Path(getattr(sys, "_MEIPASS")) / "frontend" / "dist"
+else:
+    _FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
 @asynccontextmanager
@@ -25,7 +30,7 @@ async def lifespan(_app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Tenths — iRacing Virtual Setup & Telemetry Simulator",
-        version="0.1.0",
+        version=APP_VERSION,
         lifespan=lifespan,
     )
     app.add_middleware(

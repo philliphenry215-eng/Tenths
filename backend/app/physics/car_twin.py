@@ -832,7 +832,7 @@ def simulate_car_twin_setup(
             m = f"{short}_rh_mm"
             col_k = f"Chassis.{sec}.ShockCollarOffset"
             if col_k in target_kv and col_k in base_kv and m in base_static:
-                pred_static[m] = round(base_static[m] + (target_kv[col_k] - base_kv[col_k]) * 1.15, 2)
+                pred_static[m] = round(base_static[m] - (target_kv[col_k] - base_kv[col_k]) * 1.15, 2)
 
     # Check tech rules (using twin prediction inside compliance payload)
     comp = evaluate_tech_compliance(
@@ -948,7 +948,7 @@ def simulate_car_twin_setup(
         else:
             col_k = f"Chassis.{sec}.ShockCollarOffset"
             if col_k in target_kv and col_k in base_kv and abs(target_kv[col_k] - base_kv[col_k]) > 1e-4:
-                st_s = round(st_b + (target_kv[col_k] - base_kv[col_k]) * 1.1 + (hs_s - hs_b) * 0.25, 2)
+                st_s = round(st_b - (target_kv[col_k] - base_kv[col_k]) * 1.1 + (hs_s - hs_b) * 0.25, 2)
             else:
                 st_s = round(st_b + (hs_s - hs_b) * 0.4, 2)
         mn_b = dyn_base[f"min_{short}_mm"]

@@ -2223,30 +2223,32 @@ export interface LeanEngineerBriefResponse {
     };
   };
   recommended_moves: LeanEngineerMove[];
+  tech_rules_summary?: {
+    active_knob_limit_count: number;
+    active_output_limit_count: number;
+    total_active_count: number;
+    has_track_override: boolean;
+  };
   cross_track_playbook: {
     current_track_signature: {
+      track_class?: string;
+      track_class_label?: string;
+      track_length_km?: number;
       turn_count?: number;
+      corner_symmetry_pct?: number;
       min_speed_mph?: number;
       max_speed_mph?: number;
+      speed_drop_pct?: number;
+      surface_roughness_pct?: number;
       gear_character?: string;
       full_throttle_pct?: number;
       heavy_braking_pct?: number;
       peak_lat_g?: number;
     };
-    matches: Array<{
-      track_name: string;
-      track_display_name: string;
-      similarity_pct: number;
-      turn_count: number;
-      min_speed_mph: number;
-      max_speed_mph: number;
-      gear_character: string;
-      full_throttle_pct: number;
-      heavy_braking_pct: number;
-      unique_setups: number;
-      match_reasons: string[];
-      proven_takeaways: string[];
-    }>;
+    min_match_threshold_pct?: number;
+    sparse_notice?: string | null;
+    matches: CrossTrackPlaybookMatch[];
+    other_tracks?: CrossTrackPlaybookMatch[];
   };
   practice_vs_race: {
     has_comparison: boolean;
@@ -2301,4 +2303,49 @@ export interface LeanEngineerBriefResponse {
     }>;
     surrogate_analysis: DoeAnalyzeResponse | null;
   };
+}
+
+export interface CrossTrackPhilosophySnapshot {
+  setup_name: string | null;
+  cross_weight_pct: number | null;
+  front_spring_avg_n_mm: number | null;
+  rear_spring_avg_n_mm: number | null;
+  front_arb_arm: number | null;
+  rear_arb_arm: number | null;
+  hs_front_rh_mm: number | null;
+  hs_rear_rh_mm: number | null;
+  hs_rake_mm: number | null;
+  front_ls_reb_avg: number | null;
+  front_ls_comp_avg: number | null;
+  rear_ls_reb_avg: number | null;
+  rear_ls_comp_avg: number | null;
+}
+
+export interface CrossTrackPlaybookMatch {
+  track_name: string;
+  track_display_name: string;
+  track_class?: string;
+  track_class_label?: string;
+  same_class?: boolean;
+  similarity_pct: number;
+  track_length_km?: number;
+  turn_count: number;
+  corner_symmetry_pct?: number;
+  min_speed_mph: number;
+  max_speed_mph: number;
+  speed_drop_pct?: number;
+  surface_roughness_pct?: number;
+  gear_character: string;
+  full_throttle_pct: number;
+  heavy_braking_pct: number;
+  unique_setups: number;
+  match_reasons: string[];
+  proven_takeaways: string[];
+  philosophy_compare?: {
+    current: CrossTrackPhilosophySnapshot;
+    sister: CrossTrackPhilosophySnapshot;
+  } | null;
+  seed_changes?: LeanEngineerChangeItem[];
+  seed_target_knobs?: Record<string, number>;
+  seed_verdict?: LeanEngineerMove["twin_verdict"];
 }

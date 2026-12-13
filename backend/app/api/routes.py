@@ -13,6 +13,7 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, field_validator
 
 from app.cars import CanonicalGT3Setup, get_car_adapter, has_dedicated_adapter, list_car_adapters
+from app.version import APP_VERSION
 from app.db import (
     create_ibt_layout,
     create_ibt_math_channel,
@@ -410,7 +411,7 @@ def _assess_rsi_eligibility(
 @router.get("/health")
 def health_check() -> dict[str, str]:
     """Verify backend API availability."""
-    return {"status": "ok", "phase": "phase_4"}
+    return {"status": "ok", "version": APP_VERSION, "phase": "phase_4"}
 
 
 @router.get("/settings")

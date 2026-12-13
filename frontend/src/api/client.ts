@@ -554,6 +554,19 @@ export async function markDoeRowFailedTechApi(
   });
 }
 
+export async function fetchDoeTechRulesApi(
+  carPath: string,
+  trackName?: string | null,
+  signal?: AbortSignal
+): Promise<{
+  tech_rules: DoeTechRulesState;
+  observed_output_envelope: Record<string, { min: number; max: number }>;
+}> {
+  const qs = new URLSearchParams({ car_path: carPath });
+  if (trackName) qs.set("track_name", trackName);
+  return requestJson(`/api/doe/tech-rules?${qs.toString()}`, { signal });
+}
+
 export async function saveDoeTechRulesApi(payload: {
   car_path: string;
   track_name: string;

@@ -14,11 +14,24 @@ from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _BACKEND_DIR = _REPO_ROOT / "backend"
-if str(_BACKEND_DIR) not in sys.path:
+if not getattr(sys, "frozen", False) and str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import uvicorn  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.version import APP_VERSION  # noqa: E402
+
+
+def _bundle_root() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS"))
+    return _REPO_ROOT
+
+
+def _user_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Tenths"
+    return _REPO_ROOT / "data"
 
 
 def _pick_free_port() -> int:
@@ -53,10 +66,10 @@ def _wait_for_server(port: int, server_thread: threading.Thread, timeout_sec: fl
 
 
 def _ensure_stdio_for_pythonw() -> None:
-    """Attach a log stream under data/ when pythonw.exe runs without a console (stdout/stderr is None)."""
+    """Attach a log stream under user data dir when pythonw.exe / frozen EXE runs without a console."""
     if sys.stdout is not None and sys.stderr is not None:
         return
-    log_path = _REPO_ROOT / "data" / "desktop_app.log"
+    log_path = _user_data_dir() / "desktop_app.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
@@ -171,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         _set_windows_app_id()
-        dist_index = _REPO_ROOT / "frontend" / "dist" / "index.html"
+        dist_dir = _bundle_root() / "frontend" / "dist"
+        dist_index = dist_dir / "index.html"
         if not dist_index.is_file():
             _notify_user_error(
                 f"Built dashboard not found at {dist_index}.\nRun 'npm.cmd --prefix frontend run build' first."
@@ -203,17 +217,17 @@ def main(argv: list[str] | None = None) -> int:
 
         import webview
 
-        storage_dir = _REPO_ROOT / "data" / "webview_cache"
+        storage_dir = _user_data_dir() / "webview_cache"
         storage_dir.mkdir(parents=True, exist_ok=True)
 
         icon_candidates = (
-            _REPO_ROOT / "frontend" / "dist" / "favicon.ico",
-            _REPO_ROOT / "frontend" / "public" / "favicon.ico",
+            _bundle_root() / "frontend" / "dist" / "favicon.ico",
+            _bundle_root() / "frontend" / "public" / "favicon.ico",
         )
         icon_path = next((str(p) for p in icon_candidates if p.is_file()), None)
 
         window = webview.create_window(
-            title="Tenths — iRacing Setup Engineer & Telemetry Simulator",
+            title=f"Tenths v{APP_VERSION} — iRacing Setup Engineer & Telemetry Simulator",
             url=f"{base_url}/",
             width=1480,
             height=940,
@@ -234,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             raise
         if sys.stderr is not None:
             traceback.print_exc(file=sys.stderr)
-        _notify_user_error(f"{exc}\n\nDetails saved to data\\desktop_app.log")
+        _notify_user_error(f"{exc}\n\nDetails saved to {_user_data_dir() / 'desktop_app.log'}")
         return 1
     finally:
         _destroy_win32_icons(icon_handles)
