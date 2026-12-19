@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.2
+- **Engineer Auto-Refresh & Instant Alt-Tab Sync:** New `.ibt` runs now automatically appear inside the Engineer tab for the currently selected track (no longer need to re-select the Track dropdown), and Alt-Tabbing back to Tenths triggers an immediate silent sync.
+- **Eliminated Background Sync Freeze:** No-op 8-second background polls dropped from ~54 s to ~170 ms (`317×` faster) via calibration/timing signature caching and `O(N)` session pair preloading.
+- **Faster Engineer Briefing & Database Queries:** Enabled SQLite WAL mode, cached schema initialization, cached the static setup GP model, and preloaded the Car-Wide Digital Twin context across candidate move simulations (`~5×` faster warm Engineer briefings).
+- **Smoother Telemetry Charts:** Clicking a delta pin or zooming with the mouse wheel no longer destroys and recreates ECharts canvases—hover, pin, and zoom stay smooth and flicker-free.
+
 ## v1.0.1
 - **In-App One-Click Auto-Updater:** Tenths now quietly checks GitHub Releases on startup (and via **Settings -> Updates & Version**), shows a clean banner with release notes, downloads `Tenths-Setup-vX.Y.Z.exe` with live progress, verifies its `SHA256SUMS.txt` hash, upgrades silently without touching setups or `.ibt` telemetry, and relaunches automatically.
 - **Release Tooling:** Added `SHA256SUMS.txt` checksum generation to CI & `packaging/build-release.ps1`, plus `packaging/bump-release.ps1` for one-command version releases.

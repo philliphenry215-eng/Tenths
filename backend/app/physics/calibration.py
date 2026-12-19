@@ -132,32 +132,45 @@ def discover_eligible_pairs(
     adapter = get_car_adapter(car_path=car_path)
     pairs: list[CalibrationPairSpec] = []
 
+    laps_by_sid: dict[int, list[dict[str, Any]]] = {}
+    canon_by_sid: dict[int, CanonicalGT3Setup] = {}
+    for s in sessions:
+        sid = int(s["id"])
+        laps_by_sid[sid] = get_session_laps(sid, db_path=db_path)
+        canon_by_sid[sid] = CanonicalGT3Setup.model_validate(s["canonical_setup"])
+
     for i in range(len(sessions)):
+        s_a = sessions[i]
+        sid_a = int(s_a["id"])
+        laps_a = laps_by_sid[sid_a]
+        base_a = canon_by_sid[sid_a]
+        laps_a_by_num = {l["lap_number"]: l for l in laps_a}
+        ta = s_a.get("track_temp_c")
         for j in range(i + 1, len(sessions)):
-            s_a, s_b = sessions[i], sessions[j]
+            s_b = sessions[j]
             if s_a["track_name"] != s_b["track_name"]:
                 continue
-            ta, tb = s_a.get("track_temp_c"), s_b.get("track_temp_c")
+            tb = s_b.get("track_temp_c")
             if ta is not None and tb is not None and abs(float(ta) - float(tb)) > 8.0:
                 continue
 
-            laps_a = get_session_laps(s_a["id"], db_path=db_path)
-            laps_b = get_session_laps(s_b["id"], db_path=db_path)
+            sid_b = int(s_b["id"])
+            laps_b = laps_by_sid[sid_b]
             matched = _pick_fuel_matched_pair(laps_a, laps_b)
             if matched is None:
                 continue
 
-            lap_a = next(l for l in laps_a if l["lap_number"] == matched[0])
+            lap_a = laps_a_by_num[matched[0]]
             lap_b = next(l for l in laps_b if l["lap_number"] == matched[1])
-            setup_a = _apply_live_bias(CanonicalGT3Setup.model_validate(s_a["canonical_setup"]), lap_a)
-            setup_b = _apply_live_bias(CanonicalGT3Setup.model_validate(s_b["canonical_setup"]), lap_b)
+            setup_a = _apply_live_bias(base_a, lap_a)
+            setup_b = _apply_live_bias(canon_by_sid[sid_b], lap_b)
             if not adapter.diff_setups(setup_a, setup_b):
                 continue
 
             pairs.append(
                 CalibrationPairSpec(
-                    base_session_id=int(s_a["id"]),
-                    mod_session_id=int(s_b["id"]),
+                    base_session_id=sid_a,
+                    mod_session_id=sid_b,
                     base_lap=matched[0],
                     mod_lap=matched[1],
                 )

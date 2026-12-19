@@ -27,6 +27,7 @@ def _resolve_default_db_path() -> Path:
 
 
 _DEFAULT_DB_PATH = _resolve_default_db_path()
+_INITIALIZED_DBS: set[str] = set()
 
 
 def get_db_path(db_path: str | Path | None = None) -> Path:
@@ -41,8 +42,9 @@ def get_db_path(db_path: str | Path | None = None) -> Path:
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
@@ -50,7 +52,15 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 def init_db(db_path: str | Path | None = None) -> Path:
     """Create Tenths SQLite tables (sessions, laps, Two-Tier RSI calibration, audit log)."""
     resolved = get_db_path(db_path)
+    init_key = str(resolved.resolve())
+    if init_key in _INITIALIZED_DBS and resolved.exists() and resolved.stat().st_size > 0:
+        return resolved
     with _connect(resolved) as conn:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+        except sqlite3.OperationalError:
+            pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS sessions (
@@ -256,6 +266,7 @@ def init_db(db_path: str | Path | None = None) -> Path:
             """
         )
         _ensure_schema_migrations(conn)
+    _INITIALIZED_DBS.add(init_key)
     return resolved
 
 

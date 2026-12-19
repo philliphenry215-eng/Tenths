@@ -55,6 +55,7 @@ _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
 # In-memory cache: (db_path_str, car_path, session_count, max_session_id) -> fitted twin dict
 _TWIN_CACHE: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+_STATIC_GP_CACHE: dict[tuple[int, str, str], dict[str, Any]] = {}
 
 
 class EngineeringSimulateRequest(BaseModel):
@@ -502,6 +503,26 @@ def fit_static_gp_bundle(all_sessions: list[dict[str, Any]]) -> dict[str, Any]:
     """Fit Car-Wide coupled static GP predictors (used by DOE & Designer)."""
     if len(all_sessions) < 8:
         return {}
+    import hashlib
+
+    sig = hashlib.blake2b(
+        repr(
+            [
+                (
+                    s.get("id"),
+                    s.get("file_name"),
+                    s.get("imported_at"),
+                    s.get("best_clean_lap_time_sec"),
+                )
+                for s in all_sessions
+            ]
+        ).encode("utf-8"),
+        digest_size=8,
+    ).hexdigest()
+    car_key = str(all_sessions[0].get("car_path") or "")
+    cache_key = (len(all_sessions), car_key, sig)
+    if cache_key in _STATIC_GP_CACHE:
+        return _STATIC_GP_CACHE[cache_key]
     specs = infer_knob_specs_from_sessions(all_sessions)
     kv_list = [_session_knob_values(s) for s in all_sessions]
     st_list = [_extract_cross_weight_enhanced(s.get("raw_car_setup")) for s in all_sessions]
@@ -545,12 +566,16 @@ def fit_static_gp_bundle(all_sessions: list[dict[str, Any]]) -> dict[str, Any]:
             if gp is not None:
                 models[m] = gp
 
-    return {
+    bundle = {
         "has_collar_springs": has_cs,
         "feature_keys": feature_keys,
         "medians": medians,
         "models": models,
     }
+    if len(_STATIC_GP_CACHE) > 24:
+        _STATIC_GP_CACHE.clear()
+    _STATIC_GP_CACHE[cache_key] = bundle
+    return bundle
 
 
 def predict_twin_static_bundle(
@@ -801,20 +826,38 @@ def _extract_session_tire_temps(raw_setup: dict[str, Any] | None) -> dict[str, l
 def simulate_car_twin_setup(
     req: EngineeringSimulateRequest,
     db_path: Any = None,
+    *,
+    preloaded_sessions: list[dict[str, Any]] | None = None,
+    preloaded_twin: dict[str, Any] | None = None,
+    preloaded_tech_rules: dict[str, Any] | None = None,
+    preloaded_laps: list[dict[str, Any]] | None = None,
+    preloaded_lap_full: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Simulate any garage setup adjustment using the Car-Wide 4-Corner Digital Twin + Physics."""
     resolved_db = get_db_path(db_path)
-    sessions = list_sessions_with_raw_setup(req.car_path, db_path=resolved_db)
+    sessions = (
+        preloaded_sessions
+        if preloaded_sessions is not None
+        else list_sessions_with_raw_setup(req.car_path, db_path=resolved_db)
+    )
     base_sess = next((s for s in sessions if int(s["id"]) == int(req.baseline_session_id)), None)
     if base_sess is None:
         base_sess = get_session(req.baseline_session_id, db_path=resolved_db)
     if base_sess is None:
         raise ValueError(f"Baseline session {req.baseline_session_id} not found.")
 
-    twin = fit_car_digital_twin(req.car_path, all_sessions=sessions or [base_sess], db_path=resolved_db)
+    twin = (
+        preloaded_twin
+        if preloaded_twin is not None
+        else fit_car_digital_twin(req.car_path, all_sessions=sessions or [base_sess], db_path=resolved_db)
+    )
     adapter = get_car_adapter(req.car_path)
     priors = adapter.priors
-    tech_rules = get_car_tech_rules(req.car_path, track_name=base_sess.get("track_name"), db_path=resolved_db)
+    tech_rules = (
+        preloaded_tech_rules
+        if preloaded_tech_rules is not None
+        else get_car_tech_rules(req.car_path, track_name=base_sess.get("track_name"), db_path=resolved_db)
+    )
     knob_specs = _decorate_knob_specs(_apply_knob_tech_limits(twin["knob_specs"], tech_rules))
 
     base_kv = _session_knob_values(base_sess)
@@ -859,16 +902,27 @@ def simulate_car_twin_setup(
 
     # Load baseline lap & telemetry profile for dynamic anchoring + shock histograms + cornering
     lap_num = req.lap_number or base_sess.get("best_clean_lap_number")
-    laps = get_session_laps(base_sess["id"], db_path=resolved_db)
+    laps = (
+        preloaded_laps
+        if preloaded_laps is not None
+        else get_session_laps(base_sess["id"], db_path=resolved_db)
+    )
     lap_row = next((l for l in laps if lap_num is not None and l["lap_number"] == lap_num), None)
     if lap_row is None and laps:
         clean = [l for l in laps if l.get("is_clean")]
         lap_row = min(clean or laps, key=lambda l: float(l.get("duration_sec") or l.get("lap_time_sec") or 9999.0))
-    lap_full = (
-        get_lap_with_profile(int(base_sess["id"]), int(lap_row["lap_number"]), db_path=resolved_db)
-        if lap_row
-        else None
-    )
+    if (
+        preloaded_lap_full is not None
+        and lap_row is not None
+        and preloaded_lap_full.get("lap_number") == lap_row.get("lap_number")
+    ):
+        lap_full = preloaded_lap_full
+    else:
+        lap_full = (
+            get_lap_with_profile(int(base_sess["id"]), int(lap_row["lap_number"]), db_path=resolved_db)
+            if lap_row
+            else None
+        )
     profile = (lap_full or {}).get("binned_profile") or (lap_full or {}).get("profile") or {}
 
     base_spd_mps = float(

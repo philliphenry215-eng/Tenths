@@ -75,6 +75,7 @@ export function App() {
   const [syncBanner, setSyncBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [telemetryCheckedSessionIds, setTelemetryCheckedSessionIds] = useState<number[]>([]);
+  const [libraryRevision, setLibraryRevision] = useState<number>(0);
   const [engLaunchIntent, setEngLaunchIntent] = useState<"brief" | "pad" | "debrief" | null>(null);
   const [engLaunchNonce, setEngLaunchNonce] = useState<number>(0);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
@@ -90,6 +91,7 @@ export function App() {
     settings: null,
   });
   const syncInFlightRef = useRef<boolean>(false);
+  const lastFocusSyncRef = useRef<number>(0);
 
   const theme = settings.theme;
   const units = settings.units;
@@ -120,6 +122,7 @@ export function App() {
         const res = await syncLibraryApi();
         if (res.imported_count > 0 || res.auto_calibrated.length > 0) {
           await refreshContextAndSessions();
+          setLibraryRevision((r) => r + 1);
           if (res.imported_count > 0) {
             setSyncBanner(
               `Auto-absorbed ${res.imported_count} new run${res.imported_count === 1 ? "" : "s"} into Tenths memory.`
@@ -188,7 +191,20 @@ export function App() {
         void syncTelemetryInBackground(false);
       }
     }, 8000);
-    return () => window.clearInterval(interval);
+    const triggerInstantSync = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 2000) return;
+      lastFocusSyncRef.current = now;
+      void syncTelemetryInBackground(false);
+    };
+    window.addEventListener("focus", triggerInstantSync);
+    document.addEventListener("visibilitychange", triggerInstantSync);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", triggerInstantSync);
+      document.removeEventListener("visibilitychange", triggerInstantSync);
+    };
   }, [syncTelemetryInBackground]);
 
   const handleUploadFile = async (file: File) => {
@@ -197,6 +213,7 @@ export function App() {
     try {
       const res = await uploadSessionFile(file);
       await refreshContextAndSessions(res.session_id);
+      setLibraryRevision((r) => r + 1);
       setSyncBanner(`Loaded ${res.file_name} and updated Tenths memory.`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Upload failed.");
@@ -563,6 +580,7 @@ export function App() {
               fontScale={settings.font_scale}
               highContrast={settings.high_contrast}
               syncing={syncingLibrary}
+              libraryRevision={libraryRevision}
               syncedSessionIds={telemetryCheckedSessionIds}
               initialIntent={engLaunchIntent}
               launchNonce={engLaunchNonce}

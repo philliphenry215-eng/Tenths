@@ -1,6 +1,6 @@
 import * as echarts from "echarts";
 import { Crosshair, Maximize2, Pin, PinOff, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ThemeId } from "../App";
 import type {
   IbtChannelSeries,
@@ -100,7 +100,7 @@ interface StripSpec {
   }>;
 }
 
-function TraceStripCanvas({
+const TraceStripCanvas = memo(function TraceStripCanvas({
   spec,
   xLabels,
   isLast,
@@ -133,6 +133,16 @@ function TraceStripCanvas({
   const instanceRef = useRef<echarts.ECharts | null>(null);
   const pushingZoomRef = useRef<boolean>(false);
   const rafRef = useRef<number | null>(null);
+  const onHoverIdxRef = useRef(onHoverIdx);
+  const onZoomChangeRef = useRef(onZoomChange);
+  const onClickIdxRef = useRef(onClickIdx);
+  const xLenRef = useRef(xLabels.length);
+  const zoomRangeRef = useRef(zoomRange);
+  onHoverIdxRef.current = onHoverIdx;
+  onZoomChangeRef.current = onZoomChange;
+  onClickIdxRef.current = onClickIdx;
+  xLenRef.current = xLabels.length;
+  zoomRangeRef.current = zoomRange;
 
   const isLight = theme === "S4SGoldBlueLight";
   const textCol = isLight
@@ -171,7 +181,7 @@ function TraceStripCanvas({
       if (typeof idx === "number" && Number.isFinite(idx)) {
         if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
         rafRef.current = requestAnimationFrame(() => {
-          onHoverIdx(idx);
+          onHoverIdxRef.current(idx);
         });
       }
     };
@@ -181,7 +191,7 @@ function TraceStripCanvas({
       const ev = evt as { start?: number; end?: number; batch?: Array<{ start?: number; end?: number }> };
       const src = ev.batch?.[0] ?? ev;
       if (typeof src.start === "number" && typeof src.end === "number") {
-        onZoomChange([
+        onZoomChangeRef.current([
           Math.max(0, Math.min(99, src.start)),
           Math.max(1, Math.min(100, src.end)),
         ]);
@@ -194,8 +204,8 @@ function TraceStripCanvas({
       if (!chart.containPixel("grid", ptInPixel)) return;
       const coord = chart.convertFromPixel({ seriesIndex: 0 }, ptInPixel);
       if (Array.isArray(coord) && typeof coord[0] === "number" && Number.isFinite(coord[0])) {
-        const idx = Math.max(0, Math.min(xLabels.length - 1, Math.round(coord[0])));
-        onClickIdx(idx);
+        const idx = Math.max(0, Math.min(xLenRef.current - 1, Math.round(coord[0])));
+        onClickIdxRef.current(idx);
       }
     };
 
@@ -217,7 +227,7 @@ function TraceStripCanvas({
       chart.dispose();
       instanceRef.current = null;
     };
-  }, [connectGroup, xLabels.length, onHoverIdx, onZoomChange, onClickIdx]);
+  }, [connectGroup]);
 
   // Build axis + series options whenever data/theme/units change
   useEffect(() => {
@@ -325,12 +335,13 @@ function TraceStripCanvas({
     const leftGutter = Math.round(74 * fontScale);
     const rightGutter = hasRightAxis ? Math.round(62 * fontScale) : 16;
 
+    const [zStart, zEnd] = zoomRangeRef.current;
     const dataZoom: Record<string, unknown>[] = [
       {
         type: "inside",
         xAxisIndex: 0,
-        start: zoomRange[0],
-        end: zoomRange[1],
+        start: zStart,
+        end: zEnd,
         zoomOnMouseWheel: true,
         moveOnMouseMove: false,
       },
@@ -339,8 +350,8 @@ function TraceStripCanvas({
       dataZoom.push({
         type: "slider",
         xAxisIndex: 0,
-        start: zoomRange[0],
-        end: zoomRange[1],
+        start: zStart,
+        end: zEnd,
         height: 18,
         bottom: 4,
         borderColor: gridCol,
@@ -394,7 +405,23 @@ function TraceStripCanvas({
     requestAnimationFrame(() => {
       pushingZoomRef.current = false;
     });
-  }, [spec, xLabels, isLast, zoomRange, pinIdx, theme, fontScale, highContrast, xAxisMode, textCol, gridCol, pointerCol]);
+  }, [spec, xLabels, isLast, pinIdx, theme, fontScale, highContrast, xAxisMode, textCol, gridCol, pointerCol]);
+
+  // Lightweight zoom sync without rebuilding ECharts series/axes
+  useEffect(() => {
+    const chart = instanceRef.current;
+    if (!chart) return;
+    pushingZoomRef.current = true;
+    chart.dispatchAction({
+      type: "dataZoom",
+      start: zoomRange[0],
+      end: zoomRange[1],
+    });
+    const raf = requestAnimationFrame(() => {
+      pushingZoomRef.current = false;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [zoomRange]);
 
   const stripHeightPx = isLast ? 184 : spec.isDeltaStrip ? 128 : 148;
 
@@ -404,7 +431,7 @@ function TraceStripCanvas({
       style={{ width: "100%", height: `${stripHeightPx}px`, cursor: "crosshair" }}
     />
   );
-}
+});
 
 export function TelemetryTraceStack({
   overlay,
@@ -613,6 +640,12 @@ export function TelemetryTraceStack({
     },
     [selectedCornerNum]
   );
+
+  const handleZoomChange = useCallback((next: [number, number]) => {
+    setZoomRange((prev) =>
+      Math.abs(prev[0] - next[0]) < 0.05 && Math.abs(prev[1] - next[1]) < 0.05 ? prev : next
+    );
+  }, []);
 
   const handleClickIdx = useCallback(
     (idx: number) => {
@@ -912,7 +945,7 @@ export function TelemetryTraceStack({
               fontScale={fontScale}
               highContrast={highContrast}
               xAxisMode={xAxisMode}
-              onZoomChange={setZoomRange}
+              onZoomChange={handleZoomChange}
               onHoverIdx={onChangeCursorIdx}
               onClickIdx={handleClickIdx}
             />

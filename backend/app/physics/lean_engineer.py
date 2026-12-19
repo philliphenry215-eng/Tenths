@@ -397,6 +397,7 @@ def _build_sister_seed_move(
     sis_kv: dict[str, float],
     knob_specs: dict[str, dict[str, Any]],
     db_path: Any,
+    sim_ctx: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, Any]]:
     """Build a bounded, Tech-Rule-clamped 1-step directional seed toward a strong sister track's best balance."""
     priority_knobs = (
@@ -429,6 +430,7 @@ def _build_sister_seed_move(
         knob_specs=knob_specs,
         candidate_deltas=seed_deltas,
         db_path=db_path,
+        sim_ctx=sim_ctx,
     )
 
 
@@ -659,6 +661,7 @@ def _simulate_candidate_move(
     knob_specs: dict[str, dict[str, Any]],
     candidate_deltas: dict[str, float],
     db_path: Any,
+    sim_ctx: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, Any]]:
     """Snap candidate changes to valid garage increments, build target_knobs map, and verify with Car Twin."""
     target_kv = dict(base_kv)
@@ -687,6 +690,7 @@ def _simulate_candidate_move(
     if not changes:
         return [], target_kv, {}
 
+    ctx = sim_ctx or {}
     sim = simulate_car_twin_setup(
         EngineeringSimulateRequest(
             car_path=car_path,
@@ -694,6 +698,11 @@ def _simulate_candidate_move(
             target_knobs=target_kv,
         ),
         db_path=db_path,
+        preloaded_sessions=ctx.get("sessions"),
+        preloaded_twin=ctx.get("twin"),
+        preloaded_tech_rules=ctx.get("tech_rules"),
+        preloaded_laps=ctx.get("laps"),
+        preloaded_lap_full=ctx.get("lap_full"),
     )
     aero = sim.get("aero") or {}
     bal = sim.get("balance") or {}
@@ -853,6 +862,20 @@ def build_lean_engineer_brief(
     )
     best_profile = (best_lap or {}).get("binned_profile") or {}
     best_dur = float((best_lap or {}).get("duration_sec") or 0.0)
+
+    # Preload Car-Wide Digital Twin + baseline lap context once for all candidate move simulations
+    from app.physics.car_twin import fit_car_digital_twin
+
+    preloaded_twin = fit_car_digital_twin(
+        car_path, all_sessions=all_car_sessions, db_path=resolved_db
+    )
+    sim_ctx: dict[str, Any] = {
+        "sessions": all_car_sessions,
+        "twin": preloaded_twin,
+        "tech_rules": tech_rules,
+        "laps": base_laps_full,
+        "lap_full": best_lap,
+    }
 
     # Longest stint on baseline setup signature (or longest track clean run)
     stint_source_laps = clean_full
@@ -1060,6 +1083,7 @@ def build_lean_engineer_brief(
             knob_specs=knob_specs,
             candidate_deltas=shock_knob_deltas,
             db_path=resolved_db,
+            sim_ctx=sim_ctx,
         )
         if changes:
             why_parts = [f"{sc['label']}: {sc['finding']}" for sc in skewed_corners[:2]]
@@ -1154,6 +1178,7 @@ def build_lean_engineer_brief(
             knob_specs=knob_specs,
             candidate_deltas=mech_deltas,
             db_path=resolved_db,
+            sim_ctx=sim_ctx,
         )
         if changes:
             recommended_moves.append(
@@ -1207,6 +1232,7 @@ def build_lean_engineer_brief(
             knob_specs=knob_specs,
             candidate_deltas=aero_deltas,
             db_path=resolved_db,
+            sim_ctx=sim_ctx,
         )
         if changes:
             recommended_moves.append(
@@ -1284,6 +1310,7 @@ def build_lean_engineer_brief(
                 sis_kv=sis_kv,
                 knob_specs=knob_specs,
                 db_path=resolved_db,
+                sim_ctx=sim_ctx,
             )
 
         row_item = {
@@ -1436,6 +1463,7 @@ def build_lean_engineer_brief(
             knob_specs=knob_specs,
             candidate_deltas=combo_deltas,
             db_path=resolved_db,
+            sim_ctx=sim_ctx,
         )
         if combo_changes:
             guided_runs.append(

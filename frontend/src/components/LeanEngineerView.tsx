@@ -91,6 +91,7 @@ interface LeanEngineerViewProps {
   fontScale?: number;
   highContrast?: boolean;
   syncing: boolean;
+  libraryRevision?: number;
   syncedSessionIds?: number[];
   initialIntent?: "brief" | "pad" | "debrief" | null;
   launchNonce?: number;
@@ -115,6 +116,7 @@ function formatTrackDist(km: number | undefined | null, units: UnitSystem): stri
 export function LeanEngineerView({
   context,
   units,
+  libraryRevision = 0,
   syncedSessionIds = [],
   initialIntent = null,
   launchNonce = 0,
@@ -163,6 +165,13 @@ export function LeanEngineerView({
     [cars, selectedCarPath]
   );
 
+  const activeTrackMeta = useMemo(
+    () => activeCar?.tracks.find((t) => t.track_name === selectedTrackName) ?? null,
+    [activeCar, selectedTrackName]
+  );
+  const activeTrackSessionCount = activeTrackMeta?.session_count ?? 0;
+  const activeTrackLatestSessionId = activeTrackMeta?.latest_session_id ?? 0;
+
   useEffect(() => {
     if (!activeCar || activeCar.tracks.length === 0) {
       setSelectedTrackName("");
@@ -201,6 +210,9 @@ export function LeanEngineerView({
       setBriefError(null);
       try {
         void rulesRefreshTick;
+        void libraryRevision;
+        void activeTrackSessionCount;
+        void activeTrackLatestSessionId;
         const res = await fetchLeanEngineerBrief(selectedCarPath, selectedTrackName, {
           baselineSessionId,
           mode: modeOvr,
@@ -218,7 +230,15 @@ export function LeanEngineerView({
         if (!signal?.aborted) setLoadingBrief(false);
       }
     },
-    [selectedCarPath, selectedTrackName, baselineSessionId, rulesRefreshTick]
+    [
+      selectedCarPath,
+      selectedTrackName,
+      baselineSessionId,
+      rulesRefreshTick,
+      libraryRevision,
+      activeTrackSessionCount,
+      activeTrackLatestSessionId,
+    ]
   );
 
   useEffect(() => {
@@ -233,6 +253,9 @@ export function LeanEngineerView({
     const ctrl = new AbortController();
     setTwinLoading(true);
     void rulesRefreshTick;
+    void libraryRevision;
+    void activeTrackSessionCount;
+    void activeTrackLatestSessionId;
     fetchCarTwinSummary(selectedCarPath, selectedTrackName, baselineSessionId, ctrl.signal)
       .then((res) => {
         if (ctrl.signal.aborted) return;
@@ -262,7 +285,15 @@ export function LeanEngineerView({
         if (!ctrl.signal.aborted) setTwinLoading(false);
       });
     return () => ctrl.abort();
-  }, [selectedCarPath, selectedTrackName, baselineSessionId, rulesRefreshTick]);
+  }, [
+    selectedCarPath,
+    selectedTrackName,
+    baselineSessionId,
+    rulesRefreshTick,
+    libraryRevision,
+    activeTrackSessionCount,
+    activeTrackLatestSessionId,
+  ]);
 
   // Simulate Setup Pad live whenever draftKnobs change
   useEffect(() => {

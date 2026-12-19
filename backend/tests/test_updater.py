@@ -39,10 +39,13 @@ def test_check_download_verify_and_routes(tmp_path: Path, monkeypatch) -> None:
     updater._LAST_CHECK_TS = 0.0
     updater._LAST_CHECK_RES = None
 
+    maj, min_, pat = updater.parse_semver(updater.APP_VERSION)
+    next_ver = f"{maj}.{min_}.{pat + 1}"
+    next_exe = f"Tenths-Setup-v{next_ver}.exe"
     payload = b"FAKE_INNO_INSTALLER_PAYLOAD_101"
     good_sha = hashlib.sha256(payload).hexdigest()
-    inst_url = "https://github.com/philliphenry215-eng/Tenths/releases/download/v1.0.2/Tenths-Setup-v1.0.2.exe"
-    sums_url = "https://github.com/philliphenry215-eng/Tenths/releases/download/v1.0.2/SHA256SUMS.txt"
+    inst_url = f"https://github.com/philliphenry215-eng/Tenths/releases/download/v{next_ver}/{next_exe}"
+    sums_url = f"https://github.com/philliphenry215-eng/Tenths/releases/download/v{next_ver}/SHA256SUMS.txt"
 
     class _FakeResp:
         def __init__(self, status_code: int, json_data: Any = None, text: str = ""):
@@ -74,14 +77,14 @@ def test_check_download_verify_and_routes(tmp_path: Path, monkeypatch) -> None:
             return _FakeResp(
                 200,
                 json_data={
-                    "tag_name": "v1.0.2",
-                    "name": "Tenths v1.0.2",
+                    "tag_name": f"v{next_ver}",
+                    "name": f"Tenths v{next_ver}",
                     "body": "- Faster aero check",
                     "published_at": "2026-12-13T20:00:00Z",
-                    "html_url": "https://github.com/philliphenry215-eng/Tenths/releases/tag/v1.0.2",
+                    "html_url": f"https://github.com/philliphenry215-eng/Tenths/releases/tag/v{next_ver}",
                     "assets": [
                         {
-                            "name": "Tenths-Setup-v1.0.2.exe",
+                            "name": next_exe,
                             "browser_download_url": inst_url,
                             "size": len(payload),
                         },
@@ -93,17 +96,17 @@ def test_check_download_verify_and_routes(tmp_path: Path, monkeypatch) -> None:
                     ],
                 },
             )
-        return _FakeResp(200, text=f"{good_sha}  Tenths-Setup-v1.0.2.exe\n")
+        return _FakeResp(200, text=f"{good_sha}  {next_exe}\n")
 
     monkeypatch.setattr(updater.httpx, "get", _fake_get)
     monkeypatch.setattr(updater.httpx, "stream", lambda *_a, **_kw: _FakeStream(payload))
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
 
-    info = updater.check_for_updates(force=True, current_version="1.0.1")
+    info = updater.check_for_updates(force=True, current_version=updater.APP_VERSION)
     assert info["status"] == "ok"
     assert info["update_available"] is True
-    assert info["latest_version"] == "1.0.2"
-    assert info["installer_name"] == "Tenths-Setup-v1.0.2.exe"
+    assert info["latest_version"] == next_ver
+    assert info["installer_name"] == next_exe
 
     # FastAPI endpoints reflect cached update & status
     client = TestClient(app)
@@ -129,12 +132,12 @@ def test_check_download_verify_and_routes(tmp_path: Path, monkeypatch) -> None:
         "get",
         lambda url, **_kw: _fake_get(url)
         if "api.github.com" in url
-        else _FakeResp(200, text=("0" * 64) + "  Tenths-Setup-v1.0.2.exe\n"),
+        else _FakeResp(200, text=("0" * 64) + f"  {next_exe}\n"),
     )
     bad_st = updater.start_update_download(sync=True)
     assert bad_st["state"] == "error"
     assert "Checksum mismatch" in str(bad_st["error"])
-    assert not (tmp_path / "TenthsUpdates" / "Tenths-Setup-v1.0.2.exe").exists()
+    assert not (tmp_path / "TenthsUpdates" / next_exe).exists()
 
     # Offline network errors are handled gracefully without raising
     updater._LAST_CHECK_TS = 0.0
@@ -144,6 +147,6 @@ def test_check_download_verify_and_routes(tmp_path: Path, monkeypatch) -> None:
         raise httpx.ConnectError("offline")
 
     monkeypatch.setattr(updater.httpx, "get", _offline)
-    off = updater.check_for_updates(force=True, current_version="1.0.1")
+    off = updater.check_for_updates(force=True, current_version=updater.APP_VERSION)
     assert off["status"] == "offline"
     assert off["update_available"] is False

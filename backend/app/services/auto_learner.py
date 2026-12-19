@@ -9,6 +9,7 @@ from typing import Any
 from app.cars import get_car_adapter, has_dedicated_adapter
 from app.db import (
     get_active_calibration,
+    get_db_path,
     get_session,
     list_sessions,
     upsert_session_with_laps,
@@ -23,6 +24,10 @@ from app.services.ibt_inspector import refresh_stale_sessions_timing
 
 # Cache (resolved_path_lower -> mtime_int) for .ibt files already checked and skipped (0 complete laps)
 _SKIPPED_INCOMPLETE_CACHE: dict[str, int] = {}
+# Cache DB paths whose stale lap timing was already refreshed in this process
+_TIMING_REFRESHED_DBS: set[str] = set()
+# Cache (resolved_db, car_path, track_name) -> (session_count, max_session_id) already calibration-checked
+_CALIBRATION_CHECKED_SIG: dict[tuple[str, str, str], tuple[int, int]] = {}
 
 
 def has_at_least_one_complete_lap(laps: list[ExtractedLap]) -> bool:
@@ -143,7 +148,10 @@ def sync_telemetry_library(
     max_new_per_sync: int = 25,
 ) -> dict[str, Any]:
     """Auto-absorb settled .ibt files with >= 1 complete lap and auto-run RSI calibration in the background."""
-    refresh_stale_sessions_timing(db_path=db_path)
+    resolved_db = str(get_db_path(db_path).resolve())
+    if resolved_db not in _TIMING_REFRESHED_DBS:
+        refresh_stale_sessions_timing(db_path=db_path)
+        _TIMING_REFRESHED_DBS.add(resolved_db)
     existing = list_sessions(db_path=db_path)
     known_names = {str(s["file_name"]).lower() for s in existing}
     known_paths: set[str] = set()
@@ -202,15 +210,25 @@ def sync_telemetry_library(
             except Exception:
                 continue
 
-    all_sessions = list_sessions(db_path=db_path)
+    imported_car_tracks = set(touched_car_tracks)
+    all_sessions = list_sessions(db_path=db_path) if imported else existing
+    pair_sigs: dict[tuple[str, str], tuple[int, int]] = {}
     for s in all_sessions:
         if s.get("has_physics_profile"):
-            touched_car_tracks.add((str(s["car_path"]), str(s["track_name"])))
+            key = (str(s["car_path"]), str(s["track_name"]))
+            touched_car_tracks.add(key)
+            cnt, mx = pair_sigs.get(key, (0, 0))
+            pair_sigs[key] = (cnt + 1, max(mx, int(s.get("id") or 0)))
 
     auto_calibrated: list[dict[str, Any]] = []
     for car_p, trk_n in sorted(touched_car_tracks):
+        sig_key = (resolved_db, car_p, trk_n)
+        cur_sig = pair_sigs.get((car_p, trk_n), (0, 0))
+        if (car_p, trk_n) not in imported_car_tracks and _CALIBRATION_CHECKED_SIG.get(sig_key) == cur_sig:
+            continue
         try:
             cal_res = auto_calibrate_if_needed(car_p, track_name=trk_n, db_path=db_path)
+            _CALIBRATION_CHECKED_SIG[sig_key] = cur_sig
             if cal_res is not None:
                 auto_calibrated.append(cal_res)
         except Exception:
